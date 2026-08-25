@@ -1,0 +1,1771 @@
+#!/usr/bin/env python3
+"""
+Blur faces and licence plates, and report where the blur landed.
+
+Uses purpose-trained detectors rather than guessing from a person or vehicle box:
+
+    faces   YOLOv11 fine-tuned for faces (models/face_yolo11*.onnx), with OpenCV's
+            YuNet as a fallback
+    plates  YOLOv11 fine-tuned for licence plates (models/license_plate_*.onnx)
+
+Both run through OpenCV's DNN module, so there is no extra Python dependency.
+Plates are detected on overlapping tiles of the frame: a plate is a small object,
+and shrinking a 4K frame to the detector's 640px input leaves too little of it -
+tiling recovered a plate at 0.66 confidence that whole-frame inference found at
+0.41, and matched the hand-measured position to within a few pixels.
+
+Two stages, so the cheap one can be run on its own:
+
+    --dry-run   detect and write the report, touch no video
+    (default)   detect, render a blurred copy, write the report
+
+Every blurred region is recorded with its time range, and everything deliberately
+left alone is recorded with the reason, so the report answers both "where was the
+blur applied" and "what did it decide not to hide".
+"""
+
+import argparse
+import bisect
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch      # first: onnxruntime reuses the CUDA and cuDNN DLLs torch loads
+from PIL import Image
+from torchvision.models.detection import (fasterrcnn_resnet50_fpn,
+                                          FasterRCNN_ResNet50_FPN_Weights)
+
+import output_paths
+
+try:
+    if hasattr(os, "add_dll_directory"):
+        _torch_lib = Path(torch.__file__).resolve().parent / "lib"
+        if _torch_lib.is_dir():
+            os.add_dll_directory(str(_torch_lib))
+    import onnxruntime as ort
+except Exception:                       # CPU-only install, or no onnxruntime
+    ort = None
+
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+YUNET_MODEL = MODEL_DIR / "face_detection_yunet_2023mar.onnx"
+# YOLO face models first. Measured against YuNet on real dashcam frames: both find
+# the same real faces at similar confidence, but YuNet's false positives are large
+# - a road sign at 356px, car bodywork at 71px - so they clear the size gate, while
+# YOLO's are 13-23px blobs the gate removes on its own.
+FACE_MODELS = ("face_yolo11l.onnx", "face_yolo11m.onnx", "face_yolo11n.onnx")
+# Largest available plate model first - accuracy is worth the extra inference time
+PLATE_MODELS = ("license_plate_yolo11x.onnx", "license_plate_yolo11l.onnx",
+                "license_plate_yolo11m.onnx", "license_plate_yolo11s.onnx")
+
+
+def _first_existing(names):
+    for name in names:
+        path = MODEL_DIR / name
+        if path.exists():
+            return path
+    return MODEL_DIR / names[-1]
+
+
+PLATE_MODEL = _first_existing(PLATE_MODELS)
+FACE_MODEL = _first_existing(FACE_MODELS)
+
+PERSON_LABEL = 1
+VEHICLE_LABELS = {3, 4, 6, 8}   # car, motorcycle, bus, truck
+# A plate is a far larger share of a motorcycle than of a car, so the carrier
+# tests have to know which one they are looking at
+TWO_WHEELER_LABELS = {2, 4}     # bicycle, motorcycle
+
+
+def load_config(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_detectors(cfg):
+    """Load the face and plate detectors, or explain what is missing."""
+    face = plate = None
+    if cfg.get("blur_faces", True):
+        wanted = str(cfg.get("face_detector", "auto")).lower()
+        if wanted in ("auto", "yolo") and FACE_MODEL.exists():
+            runner = _YoloRunner(FACE_MODEL, cfg.get("use_gpu", True))
+            face = {"kind": "yolo", "net": runner,
+                    "name": f"{FACE_MODEL.name} [{runner.device}]"}
+        elif YUNET_MODEL.exists():
+            face = {"kind": "yunet", "name": YUNET_MODEL.name,
+                    "det": cv2.FaceDetectorYN.create(
+                        str(YUNET_MODEL), "", (320, 320),
+                        float(cfg.get("face_confidence", 0.5)), 0.3, 5000)}
+        else:
+            raise FileNotFoundError(
+                f"No face model in {MODEL_DIR}. Fetch yolov11l-face/model.onnx from "
+                "the HuggingFace repo deepghs/yolo-face (save as face_yolo11l.onnx), "
+                "or YuNet from https://github.com/opencv/opencv_zoo")
+    context = None
+    if cfg.get("require_context", True):
+        # One COCO pass per sampled frame gives person and vehicle boxes, used to
+        # throw out detections that land where their subject cannot be
+        weights = FasterRCNN_ResNet50_FPN_Weights.DEFAULT
+        model = fasterrcnn_resnet50_fpn(weights=weights, box_score_thresh=0.5)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        context = (model.to(device).eval(), weights.transforms(), device)
+    if cfg.get("blur_plates", True):
+        if not PLATE_MODEL.exists():
+            raise FileNotFoundError(
+                f"Plate model missing: {PLATE_MODEL}. "
+                "Fetch license-plate-finetune-v1s.onnx from the HuggingFace repo "
+                "morsetechlab/yolov11-license-plate-detection")
+        plate = _YoloRunner(PLATE_MODEL, cfg.get("use_gpu", True))
+    return face, plate, context
+
+
+def _yunet_on(detector, image, min_side=320):
+    """Run YuNet on one image, upscaling small crops into its comfortable range."""
+    height, width = image.shape[:2]
+    if height < 8 or width < 8:
+        return []
+    scale = 1.0
+    if min(width, height) < min_side:
+        scale = min_side / min(width, height)
+        image = cv2.resize(image, (int(width * scale), int(height * scale)),
+                           interpolation=cv2.INTER_CUBIC)
+    detector.setInputSize((image.shape[1], image.shape[0]))
+    count, faces = detector.detect(image)
+    if faces is None:
+        return []
+    results = []
+    for face in faces:
+        x, y, w, h = (float(v) / scale for v in face[:4])
+        results.append(([x, y, x + w, y + h], float(face[-1])))
+    return results
+
+
+def detect_faces(detector, frame, cfg, people=None):
+    """Face boxes, over the whole frame and again inside each person box.
+
+    A face 30px across is a handful of pixels once a 4K frame is fed in whole, so
+    each person crop is re-run enlarged. Slower, but it is the difference between
+    finding a distant pedestrian's face and missing it.
+    """
+    if detector is None:
+        return []
+    confidence = float(cfg.get("face_confidence", 0.4))
+
+    # Same reasoning as the plate tiles: with require_context on, a face outside
+    # every person box is rejected later, so a frame with nobody in it cannot
+    # produce a kept face however hard it is searched.
+    if (people is not None and not len(people)
+            and cfg.get("require_context", True)
+            and cfg.get("prune_to_context", True)):
+        return []
+
+    crops, origins = [frame], [(0, 0)]
+    if people is not None and cfg.get("face_crop_pass", True):
+        pad = float(cfg.get("crop_padding", 0.15))
+        height, width = frame.shape[:2]
+        for box in people:
+            x1, y1, x2, y2 = box
+            bw, bh = x2 - x1, y2 - y1
+            cx1 = max(0, int(x1 - bw * pad)); cy1 = max(0, int(y1 - bh * pad))
+            cx2 = min(width, int(x2 + bw * pad)); cy2 = min(height, int(y2 + bh * pad))
+            crop = frame[cy1:cy2, cx1:cx2]
+            if crop.size == 0:
+                continue
+            crops.append(crop)
+            origins.append((cx1, cy1))
+
+    if detector["kind"] == "yolo":
+        per_crop = _yolo_batch(detector["net"], crops, confidence,
+                               max_batch=int(cfg.get("inference_batch", 8)))
+    else:
+        per_crop = [_yunet_on(detector["det"], crop) for crop in crops]
+
+    results = []
+    for (ox, oy), boxes in zip(origins, per_crop):
+        for box, score in boxes:
+            results.append(([box[0] + ox, box[1] + oy,
+                             box[2] + ox, box[3] + oy], score))
+    return _merge(results, confidence)
+
+
+def _merge(detections, threshold, containment=0.8):
+    """Collapse duplicate boxes from overlapping passes.
+
+    NMS alone is not enough here. The tiled and crop passes often return both a
+    plate and a smaller box sitting inside it; their IoU is well under the 0.4
+    threshold, so both survive, and downstream only one of them gets used. A box
+    almost entirely inside another of the same kind is the same find seen twice,
+    so the larger one absorbs it.
+    """
+    if len(detections) < 2:
+        return detections
+    boxes = [[b[0], b[1], b[2] - b[0], b[3] - b[1]] for b, _ in detections]
+    scores = [s for _, s in detections]
+    keep = cv2.dnn.NMSBoxes(boxes, scores, threshold, 0.4)
+    kept = [detections[i] for i in np.array(keep).flatten()]
+
+    kept.sort(key=lambda item: -((item[0][2] - item[0][0]) *
+                                 (item[0][3] - item[0][1])))
+    merged = []
+    for region, score in kept:
+        if any(_contained_fraction(region, bigger) >= containment
+               for bigger, _ in merged):
+            continue
+        merged.append((region, score))
+    return merged
+
+
+class _YoloRunner:
+    """Runs a single-class YOLO ONNX, on the GPU when onnxruntime can reach it.
+
+    OpenCV's DNN module is the fallback, not the preference: the PyPI
+    opencv-python wheel is built without CUDA, so cv2.dnn always lands on the CPU
+    however the backend is set, and the tiled plate pass was 95% of the runtime
+    because of it.
+
+    onnxruntime-gpu reuses the CUDA and cuDNN DLLs that torch already loads, so
+    torch has to be imported first - it is, at module import. `add_dll_directory`
+    makes that explicit rather than incidental.
+    """
+
+    def __init__(self, path, prefer_gpu=True):
+        self.name = Path(path).name
+        self.session = None
+        self.device = "cpu"
+        if prefer_gpu and ort is not None:
+            try:
+                options = ort.SessionOptions()
+                options.log_severity_level = 3      # warnings only
+                self.session = ort.InferenceSession(
+                    str(path), options,
+                    providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+                if "CUDAExecutionProvider" in self.session.get_providers():
+                    self.device = "cuda"
+                else:                                # loaded, but fell back
+                    self.session = None
+            except Exception:
+                self.session = None
+        if self.session is not None:
+            self.input_name = self.session.get_inputs()[0].name
+        else:
+            self.net = cv2.dnn.readNetFromONNX(str(path))
+
+    def __call__(self, blob):
+        """blob: (N, 3, size, size) float32 -> (N, 5, anchors) float32."""
+        if self.session is not None:
+            return self.session.run(None, {self.input_name: blob})[0]
+        if blob.shape[0] == 1:
+            self.net.setInput(blob)
+            return self.net.forward()
+        out = []
+        for single in blob:
+            self.net.setInput(single[None])
+            out.append(self.net.forward())
+        return np.concatenate(out, axis=0)
+
+
+def _letterbox_blob(images, size):
+    """Pack images into one (N, 3, size, size) batch, returning each one's scale."""
+    blob = np.zeros((len(images), size, size, 3), dtype=np.uint8)
+    scales = []
+    for index, image in enumerate(images):
+        height, width = image.shape[:2]
+        scale = min(size / width, size / height)
+        new_w, new_h = max(1, int(width * scale)), max(1, int(height * scale))
+        blob[index, :new_h, :new_w] = cv2.resize(image, (new_w, new_h))
+        scales.append(scale)
+    batch = blob.astype(np.float32)[..., ::-1] / 255.0     # BGR->RGB, 0-1
+    return np.ascontiguousarray(batch.transpose(0, 3, 1, 2)), scales
+
+
+def _decode(prediction, scale, conf_threshold):
+    """One YOLO output plane (5, anchors) -> boxes in the source image's coords."""
+    prediction = prediction.T                     # (anchors, 4 + 1)
+    scores = prediction[:, 4]
+    hits = prediction[scores >= conf_threshold]
+    if not len(hits):
+        return []
+    boxes, kept = [], []
+    for row in hits:
+        cx, cy, bw, bh = row[:4]
+        boxes.append([int((cx - bw / 2) / scale), int((cy - bh / 2) / scale),
+                      int(bw / scale), int(bh / scale)])
+        kept.append(float(row[4]))
+    keep = cv2.dnn.NMSBoxes(boxes, kept, conf_threshold, 0.45)
+    results = []
+    for index in np.array(keep).flatten():
+        x, y, w, h = boxes[index]
+        results.append(([float(x), float(y), float(x + w), float(y + h)], kept[index]))
+    return results
+
+
+def _yolo_batch(runner, images, conf_threshold, size=640, max_batch=8):
+    """Run several crops through the detector in as few passes as possible.
+
+    Batching is most of the GPU speed-up: eight 640px crops cost 19ms each where
+    one alone costs 23ms. It does not keep scaling, though - measured on a 12GB
+    card, per-image cost is flat from 2 to 12 and then jumps to 81ms at 16, once
+    the working set stops fitting. A frame produces twelve tiles plus a crop per
+    vehicle, so an unbounded batch lands on the far side of that cliff and runs
+    slower than no batching at all. Keep max_batch well under it.
+    """
+    usable = [(index, image) for index, image in enumerate(images)
+              if image is not None and image.shape[0] >= 8 and image.shape[1] >= 8]
+    results = [[] for _ in images]
+    for start in range(0, len(usable), max_batch):
+        chunk = usable[start:start + max_batch]
+        blob, scales = _letterbox_blob([image for _, image in chunk], size)
+        predictions = runner(blob)
+        for (index, _), prediction, scale in zip(chunk, predictions, scales):
+            results[index] = _decode(prediction, scale, conf_threshold)
+    return results
+
+
+def _yolo_boxes(runner, image, conf_threshold, size=640):
+    """Run a single-class YOLO ONNX over one image and return boxes in its coords."""
+    if image is None or image.shape[0] < 8 or image.shape[1] < 8:
+        return []
+    return _yolo_batch(runner, [image], conf_threshold, size)[0]
+
+
+def detect_plates(net, frame, cfg, vehicles=None):
+    """Plate boxes: tiled over the whole frame, then again inside each vehicle.
+
+    Tiling keeps a plate near its native size instead of shrinking it into the
+    detector's 640px input - it recovered a plate at 0.66 confidence that
+    whole-frame inference found at 0.41. Re-running on each vehicle crop goes
+    further still, because a crop scaled up to 640 makes even a distant plate
+    large; that pass alone scored the same plate at 0.78.
+    """
+    if net is None:
+        return []
+    conf = float(cfg.get("plate_confidence", 0.35))
+    cols = int(cfg.get("plate_tile_cols", 3))
+    rows = int(cfg.get("plate_tile_rows", 2))
+    overlap = float(cfg.get("plate_tile_overlap", 0.2))
+
+    height, width = frame.shape[:2]
+    tile_w, tile_h = int(width / cols), int(height / rows)
+    pad_x, pad_y = int(tile_w * overlap), int(tile_h * overlap)
+
+    # With require_context on, a plate that is not sitting inside a vehicle box is
+    # thrown out later regardless - so a tile holding no vehicle can only produce
+    # detections that are already destined to be rejected, and inferring on it is
+    # pure waste. Measured over the clip: 2.8 of 12 tiles hold a vehicle, and 35%
+    # of frames hold none at all. Skipping the rest changes no output and is the
+    # single biggest saving available.
+    prune = (vehicles is not None and cfg.get("require_context", True)
+             and cfg.get("prune_to_context", True))
+    if prune and not len(vehicles):
+        return []
+    carriers = []
+    if prune:
+        for box, _label in vehicles:
+            bx1, by1, bx2, by2 = (float(v) for v in box)
+            mx, my = (bx2 - bx1) * 0.05, (by2 - by1) * 0.05
+            carriers.append([bx1 - mx, by1 - my, bx2 + mx, by2 + my])
+
+    # Every tile and vehicle crop goes through the detector in one batch. On the
+    # GPU a pass over twelve tiles costs little more than a pass over one.
+    crops, origins = [], []
+    for row in range(rows):
+        for col in range(cols):
+            x1 = max(0, col * tile_w - pad_x)
+            y1 = max(0, row * tile_h - pad_y)
+            x2 = min(width, (col + 1) * tile_w + pad_x)
+            y2 = min(height, (row + 1) * tile_h + pad_y)
+            if prune and not any(_overlaps([x1, y1, x2, y2], c) for c in carriers):
+                continue
+            crops.append(frame[y1:y2, x1:x2])
+            origins.append((x1, y1))
+
+    if vehicles is not None and cfg.get("plate_crop_pass", True):
+        pad = float(cfg.get("crop_padding", 0.15))
+        for box, _label in vehicles:
+            vx1, vy1, vx2, vy2 = box
+            bw, bh = vx2 - vx1, vy2 - vy1
+            cx1 = max(0, int(vx1 - bw * pad)); cy1 = max(0, int(vy1 - bh * pad))
+            cx2 = min(width, int(vx2 + bw * pad)); cy2 = min(height, int(vy2 + bh * pad))
+            crop = frame[cy1:cy2, cx1:cx2]
+            if crop.size == 0:
+                continue
+            crops.append(crop)
+            origins.append((cx1, cy1))
+
+    found = []
+    batched = _yolo_batch(net, crops, conf,
+                          max_batch=int(cfg.get("inference_batch", 8)))
+    for (ox, oy), boxes in zip(origins, batched):
+        for box, score in boxes:
+            found.append(([box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy], score))
+
+    return _merge(found, conf)
+
+
+def clamp(region, width, height):
+    x1, y1, x2, y2 = region
+    return [max(0, int(x1)), max(0, int(y1)), min(width, int(x2)), min(height, int(y2))]
+
+
+CANONICAL_WIDTH = 128
+
+
+def sharpness(frame, region):
+    """How much real detail a region holds, measured at a fixed scale.
+
+    Laplacian variance on the raw crop is useless here: it rises with contrast and
+    falls with area, so a 20px patch of roadside clutter scored 18000 while a 566px
+    stretch of smooth car body scored 20. Resampling every region to the same width
+    first removes that. A large sharp plate keeps its edges when scaled down and
+    still scores high; a tiny or smeared one turns to mush when scaled up and
+    scores low - which is the distinction we actually want.
+    """
+    x1, y1, x2, y2 = (int(v) for v in region)
+    if x2 - x1 < 4 or y2 - y1 < 4:
+        return 0.0
+    patch = frame[y1:y2, x1:x2]
+    if patch.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    scale = CANONICAL_WIDTH / gray.shape[1]
+    target = (CANONICAL_WIDTH, max(8, int(round(gray.shape[0] * scale))))
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    gray = cv2.resize(gray, target, interpolation=interpolation)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def legibility(kind, region, frame, cfg):
+    """Decide whether a region is big and crisp enough to be worth hiding.
+
+    Returns (should_blur, measurements). Blurring what nobody could identify only
+    damages the picture, so anything under either bar is reported and left alone.
+    """
+    width_px = region[2] - region[0]
+    height_px = region[3] - region[1]
+    # Sharpness, not size, is what decides whether a plate can be read. Every
+    # plate detected in a minute of real 4K footage measured 72-146px wide, yet
+    # only some were legible: the ones with discernible characters scored 375-689
+    # on normalized sharpness, the washed-out blobs 3-232, with nothing in
+    # between. 300 sits in that gap.
+    #
+    # Faces get no sharpness test at all, because the measure runs backwards on
+    # them. Laplacian variance rewards high-frequency detail, and skin has almost
+    # none: across a minute of footage the plainly recognisable faces measured
+    # 1-11, while the things that were not faces - windscreen reflections, a
+    # roadside tree - measured 106-652. An 8.0 floor threw away eight identifiable
+    # people, including a 68px face at 0.81 confidence, and kept the reflections.
+    # Size is the only legibility proxy a face gets; whether it is a face at all
+    # is settled by corroborated() instead.
+    if kind == "face":
+        min_px = float(cfg.get("min_face_width_px", 24))
+        min_sharp = float(cfg.get("min_face_sharpness", 0))
+    else:
+        min_px = float(cfg.get("min_plate_width_px", 70))
+        min_sharp = float(cfg.get("min_plate_sharpness", 300))
+
+    measured = {"width_px": int(width_px), "height_px": int(height_px)}
+    if width_px < min_px:
+        measured["skip_reason"] = f"too small ({int(width_px)}px wide, need {int(min_px)})"
+        return False, measured
+
+    # A wide plate is readable even when the sharpness score says otherwise. The
+    # score is Laplacian variance after resampling to a fixed width, so it falls
+    # with contrast as well as with focus, and a plate on a car passing at an
+    # angle is both skewed and in shadow. Measured on real footage: a 139px plate
+    # scoring 84 has legible digits, while a 90px plate scoring 244 does not.
+    # Past this width there are enough pixels per character to read regardless.
+    if kind == "plate":
+        readable_px = float(cfg.get("plate_readable_width_px", 135))
+        if readable_px and width_px >= readable_px:
+            measured["sharpness"] = round(sharpness(frame, region), 1)
+            return True, measured
+
+    if min_sharp > 0:
+        measured["sharpness"] = round(sharpness(frame, region), 1)
+        if measured["sharpness"] < min_sharp:
+            measured["skip_reason"] = (f"not legible (sharpness {measured['sharpness']:.0f}, "
+                                       f"need {min_sharp:.0f})")
+            return False, measured
+    return True, measured
+
+
+def context_boxes(context, frame):
+    """Person and vehicle boxes for the frame, used to sanity-check detections."""
+    if context is None:
+        return None, None
+    model, transform, device = context
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    with torch.no_grad():
+        output = model([transform(image).to(device)])[0]
+    boxes = output["boxes"].cpu().numpy()
+    labels = output["labels"].cpu().numpy()
+    people = [b for b, l in zip(boxes, labels) if int(l) == PERSON_LABEL]
+    vehicles = [(b, int(l)) for b, l in zip(boxes, labels)
+                if int(l) in VEHICLE_LABELS]
+    return people, vehicles
+
+
+def _contained_fraction(inner, outer):
+    """How much of `inner` lies inside `outer`."""
+    ix1, iy1 = max(inner[0], outer[0]), max(inner[1], outer[1])
+    ix2, iy2 = min(inner[2], outer[2]), min(inner[3], outer[3])
+    overlap = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area = max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+    return overlap / area
+
+
+def plausible_shape(kind, region, frame_width, cfg, frame_height=None,
+                    carrier=None):
+    """Reject boxes that cannot be the thing they claim to be.
+
+    Lowering the detector threshold for recall let through a 1442px-wide "plate"
+    covering road and sky. Shape and size rule those out without costing a real
+    detection: plates are wide, short and small relative to the frame; faces are
+    taller than they are wide.
+    """
+    width = region[2] - region[0]
+    height = region[3] - region[1]
+    if width < 2 or height < 2:
+        return False, "degenerate box"
+    aspect = width / height
+
+    # A box against a frame edge is only part of the thing it found, so its
+    # measured aspect is not the object's aspect and cannot be tested as if it
+    # were. Clipped left or right, the width is cut short and the true aspect is
+    # *at least* what was measured, so only the upper bound still means anything;
+    # clipped top or bottom, only the lower bound does. Without this a plate on a
+    # car drawing alongside collapses to square as it leaves the frame and is
+    # thrown out mid-pass - one frame at 34.3s sat between two blurred ones.
+    clipped_x = region[0] <= 1 or region[2] >= frame_width - 1
+    clipped_y = frame_height is not None and (region[1] <= 1
+                                              or region[3] >= frame_height - 1)
+
+    if kind == "plate":
+        # Wide enough to exclude a badge, loose enough to keep a plate seen at an
+        # angle: the same plate that measures 3.4 head-on foreshortens to 1.8 as
+        # the car passes.
+        lo = float(cfg.get("plate_aspect_min", 1.7))
+        if carrier in TWO_WHEELER_LABELS:
+            # Motorcycle plates are commonly square or two-line rather than the
+            # long strip a car carries
+            lo = float(cfg.get("plate_aspect_min_two_wheeler", 0.8))
+        hi = float(cfg.get("plate_aspect_max", 7.0))
+        max_frac = float(cfg.get("plate_max_frame_fraction", 0.2))
+        if aspect < lo and not clipped_x:
+            return False, f"wrong shape for a plate (aspect {aspect:.1f})"
+        if aspect > hi and not clipped_y:
+            return False, f"wrong shape for a plate (aspect {aspect:.1f})"
+        if width > frame_width * max_frac:
+            return False, f"too wide for a plate ({int(width)}px)"
+    else:
+        lo = float(cfg.get("face_aspect_min", 0.4))
+        hi = float(cfg.get("face_aspect_max", 1.6))
+        max_frac = float(cfg.get("face_max_frame_fraction", 0.25))
+        if aspect < lo and not clipped_x:
+            return False, f"wrong shape for a face (aspect {aspect:.1f})"
+        if aspect > hi and not clipped_y:
+            return False, f"wrong shape for a face (aspect {aspect:.1f})"
+        if width > frame_width * max_frac:
+            return False, f"too wide for a face ({int(width)}px)"
+    return True, None
+
+
+def corroborated(kind, region, candidates, cfg):
+    """True when the detection sits inside something that could plausibly carry it.
+
+    Three things have to hold, each added after something got through:
+
+    * containment - most of the box inside a person or vehicle. Overlap alone is
+      useless, a box spanning half the frame overlaps everything.
+    * relative size - a plate is a small part of its car. Without this the
+      detector's habit of returning the whole vehicle as one "plate" passes,
+      because a car is trivially contained in its own box.
+    * position - a plate sits low on the vehicle, not across its roof.
+    """
+    if candidates is None:
+        return True, None, None
+    needed = float(cfg.get("containment", 0.7))
+    slack = float(cfg.get("context_slack", 0.15))
+    max_ratio = float(cfg.get("plate_max_carrier_ratio", 0.45))
+    min_depth = float(cfg.get("plate_min_carrier_depth", 0.6))
+    max_offset = float(cfg.get("plate_max_carrier_offset", 0.25))
+
+    width = region[2] - region[0]
+    height = region[3] - region[1]
+    saw_carrier = False
+
+    for candidate in candidates:
+        # Vehicles arrive as (box, COCO label); people as bare boxes
+        label = None
+        if isinstance(candidate, tuple) and len(candidate) == 2:
+            candidate, label = candidate
+        box = [float(v) for v in candidate]
+        outer = [box[0] - width * slack, box[1] - height * slack,
+                 box[2] + width * slack, box[3] + height * slack]
+        if _contained_fraction(region, outer) < needed:
+            continue
+        saw_carrier = True
+        carrier_width = max(1e-6, box[2] - box[0])
+        carrier_height = max(1e-6, box[3] - box[1])
+        centre_y = (region[1] + region[3]) / 2.0
+
+        if kind == "face":
+            # A face is a modest part of a person, near the top. Without this a
+            # taillight sitting inside a person box passes as a face.
+            #
+            # Measured over the same minute of footage: every confirmed face was
+            # 0.07-0.22 of its person box. The three confirmed non-faces sat at
+            # 0.297, 0.38 and 0.54 - a windscreen reflection that the person
+            # detector also called a person, and a framed picture at a roadside
+            # stall. 0.25 splits the two groups; the gap either side of it is
+            # only about 0.03, so treat this as the knob to revisit first if a
+            # real face goes unblurred or a reflection comes back.
+            if height / carrier_height > float(cfg.get("face_max_carrier_ratio", 0.25)):
+                continue
+            centre_y = (region[1] + region[3]) / 2.0
+            if (centre_y - box[1]) / carrier_height > float(
+                    cfg.get("face_max_carrier_depth", 0.5)):
+                continue
+            return True, None, label
+
+        # Measured against six confirmed plates in real footage, which cluster
+        # tightly: 0.22-0.28 of the carrier's width, 0.12-0.21 off its centre
+        # line, 0.70-0.74 of the way down. Every false positive reviewed sat
+        # outside that on at least one axis - a TOYOTA tailgate badge too high,
+        # a roadside wall and lettering on a truck flank too far off centre.
+        # A plate spans a good share of a motorcycle's width where it is a small
+        # part of a car's, so the same limit cannot serve both. Rear plate ~150mm
+        # wide on a bike about 700mm across is over 0.2 before any camera angle;
+        # the car figure measured 0.16-0.26 of a carrier several times wider.
+        limit = max_ratio
+        if label in TWO_WHEELER_LABELS:
+            limit = float(cfg.get("plate_max_carrier_ratio_two_wheeler", 0.85))
+        if width / carrier_width > limit:
+            continue                      # this "plate" is most of the vehicle
+        if (centre_y - box[1]) / carrier_height < min_depth:
+            continue                      # too high up the vehicle to be a plate
+        centre_x = (region[0] + region[2]) / 2.0
+        carrier_centre_x = (box[0] + box[2]) / 2.0
+        # Generous, because this only rules out the extreme case. A car passing at
+        # an angle has a box spanning its front *and* its flank, so the plate sits
+        # well off that box's centre through no fault of its own - confirmed
+        # plates on angled cars measured 0.28-0.43 against 0.17-0.25 head-on, and
+        # one at 0.45 as the car drew alongside. Tightening this has twice thrown
+        # away a real plate and, measured over a whole clip, removing it entirely
+        # admitted nothing new - so it is kept only as a backstop, set loose.
+        if abs(centre_x - carrier_centre_x) / carrier_width > max_offset:
+            continue                      # plates sit on the face, not the flank
+        return True, None, label
+
+    if not saw_carrier:
+        return False, ("no person there" if kind == "face"
+                       else "no vehicle there"), None
+    return False, ("does not sit on the person like a face" if kind == "face"
+                   else "does not sit on the vehicle like a plate"), None
+
+
+def parse_timespans(text):
+    """Turn "0:34-0:35.5,41.2-42" into [(34.0, 35.5), (41.2, 42.0)] seconds.
+
+    Both plain seconds and mm:ss(.s) are accepted, because a timestamp noticed
+    while scrubbing a video is read off in mm:ss.
+    """
+    def seconds(part):
+        part = part.strip()
+        if not part:
+            raise ValueError("empty timestamp")
+        total = 0.0
+        for piece in part.split(":"):
+            total = total * 60 + float(piece)
+        return total
+
+    spans = []
+    for chunk in str(text).replace(" ", "").split(","):
+        if not chunk:
+            continue
+        if "-" not in chunk:
+            # a bare timestamp means that one moment, widened to a frame or two
+            middle = seconds(chunk)
+            spans.append((middle, middle))
+            continue
+        start, _, end = chunk.partition("-")
+        first, last = seconds(start), seconds(end)
+        if last < first:
+            first, last = last, first
+        spans.append((first, last))
+    if not spans:
+        raise ValueError("no timespans given")
+    return spans
+
+
+def recheck_spans(video_path, cfg, spans, scan=None):
+    """Re-examine every frame inside the given spans and merge what turns up.
+
+    The normal scan is a compromise: thresholds set so a whole clip comes out
+    right on average. When a plate is visible in a particular second and was not
+    blurred, the useful question is not "why" but "look again, harder, just
+    here" - the span itself is the reviewer asserting there is something there.
+    So the gates are relaxed inside it, from the `privacy.recheck` block.
+
+    Corroboration is not relaxed by default: a face still has to sit on a person
+    and a plate on a vehicle, which is what keeps roadside foliage out. Set
+    `recheck.require_context` to false to drop even that.
+    """
+    tuned = dict(cfg)
+    tuned.update(cfg.get("recheck") or {})
+    detectors = load_detectors(tuned)
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise RuntimeError("Cannot open " + str(video_path))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+    wanted = set()
+    for first, last in spans:
+        begin = max(0, int(round(first * fps)))
+        finish = int(round(last * fps))
+        if finish < begin:
+            finish = begin
+        for index in range(begin, finish + 1):
+            if total and index >= total:
+                break
+            wanted.add(index)
+    if not wanted:
+        capture.release()
+        return [], []
+
+    pretty = ", ".join(f"{a:g}-{b:g}s" if a != b else f"{a:g}s" for a, b in spans)
+    print(f"🔁 Rechecking {len(wanted)} frame(s) in {pretty}")
+
+    detections, skipped = [], []
+    index = 0
+    last_wanted = max(wanted)
+    while index <= last_wanted:
+        if index not in wanted:
+            if not capture.grab():
+                break
+            index += 1
+            continue
+        ok, frame = capture.read()
+        if not ok:
+            break
+        analyse_frame(frame, index, fps, tuned, detectors, (width, height),
+                      detections, skipped)
+        index += 1
+    capture.release()
+
+    if scan is not None:
+        merge_recheck(scan, detections, skipped, wanted)
+    print(f"   found {len(detections)} region(s), {len(skipped)} left alone")
+    return detections, skipped
+
+
+def merge_recheck(scan, detections, skipped, frames):
+    """Replace whatever the original scan said about these frames.
+
+    A recheck is a second opinion on a known set of frames, not an addition to
+    the first one - keeping both would leave the old rejections in the report
+    contradicting the new detections, and double up the boxes that agree.
+    """
+    scan["detections"] = [d for d in scan.get("detections", [])
+                          if d.get("frame") not in frames] + detections
+    scan["skipped"] = [s for s in scan.get("skipped", [])
+                       if s.get("frame") not in frames] + skipped
+    scan["detections"].sort(key=lambda d: (d["kind"], d.get("frame") or 0))
+    scan["skipped"].sort(key=lambda d: (d["kind"], d.get("frame") or 0))
+    scan["rechecked_frames"] = sorted(frames)
+    scan["analysed"] = sorted(set(scan.get("analysed") or []) | set(frames))
+    return scan
+
+
+def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped):
+    """Run the detectors on one frame, sorting every box into kept or skipped.
+
+    Shared by the main scan and by --recheck, so a re-examined frame is judged by
+    exactly the same code as a normally scanned one.
+    """
+    face_detector, plate_net, context = detectors
+    width, height = size
+    timestamp = index / fps
+    people, vehicles = context_boxes(context, frame)
+
+    found = [("face", box, score)
+             for box, score in detect_faces(face_detector, frame, cfg, people)]
+    found += [("plate", box, score)
+              for box, score in detect_plates(plate_net, frame, cfg, vehicles)]
+
+    for kind, box, score in found:
+        region = clamp(box, width, height)
+        # Carrier first, shape second. "Wrong shape" is eligible for rescue and
+        # "no carrier" is not, so a detection with no carrier at all has to be
+        # recorded as such - otherwise it depends on which test happened to fire
+        # first, and skipping empty tiles (prune_to_context) would quietly change
+        # the result.
+        support = people if kind == "face" else vehicles
+        ok_context, context_reason, carrier = corroborated(kind, region, support, cfg)
+        if not ok_context:
+            skipped.append(_record(kind, timestamp, index, score, region,
+                                   skip_reason=context_reason))
+            continue
+
+        ok_shape, shape_reason = plausible_shape(kind, region, width, cfg, height,
+                                                 carrier)
+        if not ok_shape:
+            skipped.append(_record(kind, timestamp, index, score, region,
+                                   skip_reason=shape_reason))
+            continue
+
+        keep, measured = legibility(kind, region, frame, cfg)
+        record = _record(kind, timestamp, index, score, region)
+        record.update(measured)
+        (detections if keep else skipped).append(record)
+    return len(found)
+
+
+def _record(kind, timestamp, index, score, region, skip_reason=None):
+    entry = {
+        "kind": kind,
+        "timestamp": round(timestamp, 3),
+        "frame": index,
+        "score": float(score),
+        "region": region,
+        "width_px": int(region[2] - region[0]),
+        "height_px": int(region[3] - region[1]),
+    }
+    if skip_reason is not None:
+        entry["skip_reason"] = skip_reason
+    return entry
+
+
+def detect_regions(video_path, cfg):
+    """Scan the video and return every region needing a blur, with timings."""
+    interval = float(cfg.get("sample_interval", 0.5))
+    face_detector, plate_net, context = load_detectors(cfg)
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise RuntimeError("Cannot open " + str(video_path))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    # sample_interval 0 means every frame: no gap for a subject to hide in, at
+    # roughly one second of compute per frame
+    step = 1 if interval <= 0 else max(1, int(round(fps * interval)))
+    interval = step / fps
+
+    print(f"🔍 Scanning {Path(video_path).name} ({width}x{height}, {total} frames) "
+          f"{'every frame' if step == 1 else f'every {interval:.3g}s'}")
+    print(f"   faces: {face_detector['name'] if face_detector else 'off'} | "
+          f"plates: {f'{PLATE_MODEL.name} tiled [{plate_net.device}]' if plate_net else 'off'}")
+
+    detections = []
+    skipped = []
+    analysed = []
+    frame_index = 0
+    scanned = 0
+    start_time = time.time()
+
+    detectors = (face_detector, plate_net, context)
+
+    def analyse(index, frame):
+        nonlocal scanned
+        analyse_frame(frame, index, fps, cfg, detectors, (width, height),
+                      detections, skipped)
+        analysed.append(index)
+        scanned += 1
+        if scanned % 20 == 0 and total:
+            print(f"   {index}/{total} frames ({index/total:.0%}) - "
+                  f"{len(detections)} regions so far")
+
+    while True:
+        if not capture.grab():
+            break
+        if frame_index % step == 0:
+            ok, frame = capture.retrieve()
+            if not ok:
+                break
+            analyse(frame_index, frame)
+        frame_index += 1
+
+    capture.release()
+    print(f"   ✓ Scanned {scanned} frames in {time.time()-start_time:.0f}s, "
+          f"found {len(detections)} regions")
+    if skipped:
+        reasons = {}
+        for item in skipped:
+            key = item.get("skip_reason", "?").split(" (")[0]
+            reasons[key] = reasons.get(key, 0) + 1
+        detail = ", ".join(f"{n} {why}" for why, n in
+                           sorted(reasons.items(), key=lambda kv: -kv[1]))
+        print(f"   {len(skipped)} left alone: {detail}")
+
+    return {
+        "video": str(video_path), "width": width, "height": height, "fps": fps,
+        "frame_count": frame_index, "sample_interval": interval,
+        "face_detector": face_detector["name"] if face_detector else "off",
+        "detections": detections, "skipped": skipped,
+        "analysed": sorted(analysed),
+    }
+
+
+def _overlaps(a, b):
+    return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _union(a, b):
+    return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+
+
+def rescue_confirmed(scan, cfg):
+    """Blur a subject for its whole pass, not only the frames it reads well on.
+
+    A plate grows from 30px to 180px as a car approaches, and clears the
+    legibility bar for only part of that. Blurring just those frames leaves the
+    same plate visible either side of them and makes the blur flicker on and off
+    one car. Once any frame of a subject is confirmed, neighbouring frames that
+    found the same thing are blurred too, and the chain extends outwards from
+    there for as long as the detections keep overlapping.
+
+    Only legibility rejections are eligible. "Wrong shape" and "no vehicle there"
+    mean it was never the thing it claimed to be, and no neighbour makes it one.
+    """
+    if not cfg.get("rescue_confirmed", True):
+        return 0
+    window = float(cfg.get("rescue_window_seconds", 1.0))
+    slack = float(cfg.get("rescue_overlap_slack", 0.6))
+    # How far the subject is allowed to have moved, per frame of gap, as a
+    # multiple of its own size. A car drawing alongside covers 250px in one frame
+    # - more than its own plate is wide - so a fixed slack cannot reach from one
+    # confirmed frame to the next and the chain breaks exactly where the subject
+    # is closest and most readable.
+    motion = float(cfg.get("rescue_motion_slack", 1.0))
+    # "Wrong shape" is eligible too: a plate leaving the frame is clipped, and the
+    # part still visible is the wrong shape for a plate through no fault of its
+    # own. Rejections that mean "there is no carrier here" stay ineligible - no
+    # neighbour turns a tree into a plate.
+    eligible = ("too small", "not legible", "wrong shape")
+
+    pool = [item for item in scan["skipped"]
+            if any(item.get("skip_reason", "").startswith(w) for w in eligible)]
+    taken = [False] * len(pool)
+    frontier = list(scan["detections"])
+    rescued = []
+
+    while frontier:
+        nxt = []
+        for index, item in enumerate(pool):
+            if taken[index]:
+                continue
+            region = item["region"]
+            width = region[2] - region[0]
+            height = region[3] - region[1]
+            for other in frontier:
+                if other["kind"] != item["kind"]:
+                    continue
+                if abs(other["timestamp"] - item["timestamp"]) > window:
+                    continue
+                gap = abs((other.get("frame") or 0) - (item.get("frame") or 0)) or 1
+                reach = slack + motion * gap
+                grown = [region[0] - width * reach, region[1] - height * reach,
+                         region[2] + width * reach, region[3] + height * reach]
+                if not _overlaps(grown, other["region"]):
+                    continue
+                promoted = dict(item)
+                promoted["rescued_from"] = promoted.pop("skip_reason")
+                taken[index] = True
+                rescued.append(promoted)
+                nxt.append(promoted)
+                break
+        frontier = nxt
+
+    if rescued:
+        scan["detections"].extend(rescued)
+        scan["detections"].sort(key=lambda d: (d["kind"], d["timestamp"]))
+        keep = [item for index, item in enumerate(pool) if taken[index]]
+        dropped = {(i["kind"], i["timestamp"], tuple(i["region"])) for i in keep}
+        scan["skipped"] = [item for item in scan["skipped"]
+                           if (item["kind"], item["timestamp"],
+                               tuple(item["region"])) not in dropped]
+        reasons = sorted({r["rescued_from"].split(" (")[0] for r in rescued})
+        print(f"   + {len(rescued)} rescued as part of a confirmed subject "
+              f"({', '.join(reasons)})")
+    return len(rescued)
+
+
+def bridge_gaps(scan, cfg):
+    """Fill single-frame holes where the detector blinked.
+
+    A plate visible across twenty frames is occasionally missed on one of them -
+    motion blur, a shadow - and the blur flicks off for 1/24th of a second. The
+    rescue pass cannot help: it promotes rejected candidates, and on these frames
+    the detector returned nothing at all to promote. Measured over a 60s clip, 16
+    frames sat unblurred between two blurred ones; 12 had the same subject either
+    side, and 6 of those had no candidate whatsoever.
+
+    Two detections of one subject a frame or two apart bracket where it was in
+    between, so the gap is filled by interpolating between them - not by tracking,
+    which guesses forward from one end and drifts.
+    """
+    if not cfg.get("bridge_gaps", True):
+        return 0
+    span = int(cfg.get("max_bridge_frames", 3))
+    slack = float(cfg.get("rescue_motion_slack", 1.0))
+    detections = scan.get("detections") or []
+    have = {}
+    for det in detections:
+        if det.get("frame") is not None:
+            have.setdefault((det["kind"], det["frame"]), []).append(det["region"])
+
+    added = []
+    by_kind = {}
+    for det in detections:
+        if det.get("frame") is not None:
+            by_kind.setdefault(det["kind"], []).append(det)
+    for kind, items in by_kind.items():
+        items.sort(key=lambda d: d["frame"])
+        for index, first in enumerate(items):
+            for second in items[index + 1:]:
+                gap = second["frame"] - first["frame"]
+                if gap < 2:
+                    continue
+                if gap > span + 1:
+                    break
+                if not _overlaps(expand(first["region"], slack * gap),
+                                 second["region"]):
+                    continue
+                for step in range(1, gap):
+                    frame = first["frame"] + step
+                    ratio = step / gap
+                    region = [int(round(a + (b - a) * ratio))
+                              for a, b in zip(first["region"], second["region"])]
+                    if any(_overlaps(region, other)
+                           for other in have.get((kind, frame), [])):
+                        continue
+                    entry = {
+                        "kind": kind,
+                        "timestamp": round(frame / max(scan.get("fps") or 1, 1), 3),
+                        "frame": frame,
+                        "score": min(first.get("score", 1.0),
+                                     second.get("score", 1.0)),
+                        "region": region,
+                        "width_px": region[2] - region[0],
+                        "height_px": region[3] - region[1],
+                        "bridged": True,
+                    }
+                    have.setdefault((kind, frame), []).append(region)
+                    added.append(entry)
+                break
+    if added:
+        detections.extend(added)
+        detections.sort(key=lambda d: (d["kind"], d.get("frame") or 0))
+        # Bridged frames were examined; the region is simply known to be there
+        scan["analysed"] = sorted(set(scan.get("analysed") or [])
+                                  | {a["frame"] for a in added})
+        print(f"   + {len(added)} frame(s) bridged where the detector blinked")
+    return len(added)
+
+
+def group_events(scan, cfg):
+    """Link detections of the same subject into tracks.
+
+    Each track keeps its individual sample points, not just a bounding union. On a
+    dashcam the subject crosses a large part of the frame in under a second, so a
+    single union region blurred for the whole span sits mostly on empty road - the
+    renderer interpolates between the points instead.
+    """
+    hold = float(cfg.get("hold_seconds", max(0.2, scan["sample_interval"] * 1.5)))
+    tracks = []
+    for det in sorted(scan["detections"], key=lambda d: (d["kind"], d["timestamp"])):
+        match = None
+        for track in reversed(tracks):
+            if track["kind"] != det["kind"]:
+                continue
+            if det["timestamp"] - track["end"] > hold:
+                continue
+            if _overlaps(track["points"][-1]["region"], det["region"]):
+                match = track
+                break
+        point = {"t": det["timestamp"], "frame": det.get("frame"),
+                 "region": list(det["region"])}
+        if det.get("bridged"):
+            point["bridged"] = True
+        if match:
+            match["end"] = det["timestamp"]
+            match["count"] += 1
+            match["points"].append(point)
+            match["region"] = _union(match["region"], det["region"])
+            match["max_score"] = max(match["max_score"], det["score"])
+        else:
+            tracks.append({
+                "kind": det["kind"], "start": det["timestamp"], "end": det["timestamp"],
+                "region": list(det["region"]), "count": 1, "max_score": det["score"],
+                "points": [point],
+            })
+    for track in tracks:
+        track["blur_until"] = round(track["end"] + hold, 3)
+        track["duration"] = round(track["blur_until"] - track["start"], 3)
+    return sorted(tracks, key=lambda t: t["start"])
+
+
+def expand(region, margin):
+    width = region[2] - region[0]
+    height = region[3] - region[1]
+    return [region[0] - width * margin, region[1] - height * margin,
+            region[2] + width * margin, region[3] + height * margin]
+
+
+def track_region(prev_gray, gray, region):
+    """Carry a region from one frame to the next with optical flow.
+
+    Detection runs a few times a second, but a car crosses a large part of the
+    frame in that time, so a region held still between detections trails behind
+    the thing it is meant to hide. Tracking the pixels inside it keeps the blur
+    on the subject; returns None when the region can no longer be followed.
+    """
+    x1, y1, x2, y2 = (int(v) for v in region)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(prev_gray.shape[1], x2), min(prev_gray.shape[0], y2)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return None
+
+    patch = prev_gray[y1:y2, x1:x2]
+    points = cv2.goodFeaturesToTrack(patch, maxCorners=40, qualityLevel=0.01,
+                                     minDistance=3, blockSize=5)
+    if points is None or len(points) < 4:
+        return None
+    points = points.reshape(-1, 2) + [x1, y1]
+
+    lk = dict(winSize=(21, 21), maxLevel=3,
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03))
+    moved, status, _ = cv2.calcOpticalFlowPyrLK(
+        prev_gray, gray, points.astype("float32"), None, **lk)
+    if moved is None:
+        return None
+    good = status.reshape(-1) == 1
+    if good.sum() < 4:
+        return None
+
+    shift = np.median(moved[good] - points[good], axis=0)
+    return [region[0] + shift[0], region[1] + shift[1],
+            region[2] + shift[0], region[3] + shift[1]]
+
+
+def drop_unsupported(events, scan, cfg):
+    """Optionally drop one-off detections with nothing nearby to back them up.
+
+    A plate or face normally appears over several samples as the vehicle or person
+    moves through the frame. A detection that shows up once, with nothing similar
+    near it in space or time, is more often detector noise - on real footage this
+    caught windscreen glare read as a face and a dark grille patch read as a plate.
+
+    Off by default, deliberately. A stray blur costs a little picture quality; a
+    dropped real face costs the anonymity this tool exists to provide, and among
+    the detections this rule removed were faces never confirmed to be false.
+    """
+    if not cfg.get("require_support", False) or len(events) < 2:
+        return events, []
+    window = float(cfg.get("support_window_seconds", 1.5))
+    dx = float(cfg.get("support_max_dx", 600))
+    dy = float(cfg.get("support_max_dy", 250))
+
+    def centre(event):
+        region = event["region"]
+        return (region[0] + region[2]) / 2.0, (region[1] + region[3]) / 2.0
+
+    kept, dropped = [], []
+    for event in events:
+        cx, cy = centre(event)
+        supported = False
+        for other in events:
+            if other is event or other["kind"] != event["kind"]:
+                continue
+            if abs(other["start"] - event["start"]) > window:
+                continue
+            ox, oy = centre(other)
+            if abs(ox - cx) <= dx and abs(oy - cy) <= dy:
+                supported = True
+                break
+        if supported:
+            kept.append(event)
+        else:
+            dropped.append({
+                "kind": event["kind"], "timestamp": event["start"],
+                "score": event["max_score"], "region": event["region"],
+                "width_px": int(event["region"][2] - event["region"][0]),
+                "height_px": int(event["region"][3] - event["region"][1]),
+                "skip_reason": "no nearby support",
+            })
+    if dropped:
+        print(f"   {len(dropped)} one-off detection(s) dropped for lack of support")
+    return kept, dropped
+
+
+def scan_from_report(path):
+    """Rebuild a previous scan from its report, so review costs no re-detection.
+
+    Scanning a minute of 4K takes ten minutes; reviewing the contact sheet and
+    deciding what was wrong takes seconds. Those should not be coupled.
+    """
+    with open(path) as handle:
+        report = json.load(handle)
+    meta = report.get("scan")
+    if not meta:
+        raise ValueError("Report has no scan metadata - rerun the detection once "
+                         "to produce a report that can be reused")
+    detections = []
+    for event in report.get("events", []):
+        for point in event.get("points", []):
+            detections.append({"kind": event["kind"], "timestamp": point["t"],
+                               "frame": point.get("frame"),
+                               "score": event.get("max_score", 1.0),
+                               "region": point["region"]})
+    scan = dict(meta)
+    scan["detections"] = detections
+    scan["skipped"] = report.get("skipped", [])
+    scan["analysed"] = _from_ranges(report.get("analysed") or [])
+    return report, scan
+
+
+def _as_ranges(frames):
+    """[1,2,3,7,8] -> [[1,3],[7,8]], so a report does not carry 1442 integers."""
+    out = []
+    for index in sorted(frames):
+        if out and index == out[-1][1] + 1:
+            out[-1][1] = index
+        else:
+            out.append([index, index])
+    return out
+
+
+def _from_ranges(ranges):
+    frames = []
+    for pair in ranges:
+        if not pair:
+            continue
+        first = pair[0]
+        last = pair[1] if len(pair) > 1 else pair[0]
+        frames.extend(range(int(first), int(last) + 1))
+    return frames
+
+
+def apply_exclusions(events, scan, excluded):
+    """Drop detections the reviewer marked as wrong, by contact-sheet index."""
+    if not excluded:
+        return events, []
+    kept, dropped = [], []
+    for index, event in enumerate(events):
+        if index in excluded:
+            dropped.append({
+                "kind": event["kind"], "timestamp": event["start"],
+                "score": event["max_score"], "region": event["region"],
+                "width_px": int(event["region"][2] - event["region"][0]),
+                "height_px": int(event["region"][3] - event["region"][1]),
+                "skip_reason": "excluded by reviewer",
+            })
+            continue
+        kept.append(event)
+    if dropped:
+        print(f"   ✂️  {len(dropped)} detection(s) excluded by hand: "
+              + ", ".join(str(i) for i in sorted(excluded)))
+    # the renderer seeds from raw detections, so drop those too
+    removed = [d["region"] for d in dropped]
+    scan["detections"] = [
+        det for det in scan["detections"]
+        if not any(_contained_fraction(det["region"], region) > 0.5
+                   and abs(det["timestamp"] - drop["timestamp"]) < 0.01
+                   for region, drop in zip(removed, dropped))]
+    return kept, dropped
+
+
+def blur_region(frame, region, cfg):
+    x1, y1, x2, y2 = region
+    if x2 <= x1 or y2 <= y1:
+        return
+    patch = frame[y1:y2, x1:x2]
+    if cfg.get("_debug_boxes"):
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+        return
+    if cfg.get("pixelate", True):
+        blocks = max(2, int(cfg.get("pixel_blocks", 8)))
+        small = cv2.resize(patch, (blocks, blocks), interpolation=cv2.INTER_AREA)
+        frame[y1:y2, x1:x2] = cv2.resize(small, (x2 - x1, y2 - y1),
+                                         interpolation=cv2.INTER_NEAREST)
+    else:
+        kernel = max(3, int(cfg.get("blur_kernel", 51)) | 1)
+        frame[y1:y2, x1:x2] = cv2.GaussianBlur(patch, (kernel, kernel), 0)
+
+
+def _expiry(seeded, analysed, fps, max_track_seconds):
+    """The first frame this region must no longer be drawn on.
+
+    Whichever comes first: the next frame the detectors examined without
+    re-seeding it, or the tracking limit.
+    """
+    limit = seeded + max(0, int(round(max_track_seconds * fps))) + 1
+    if analysed:
+        position = bisect.bisect_right(analysed, seeded)
+        if position < len(analysed):
+            limit = min(limit, analysed[position])
+    return limit
+
+
+def render(video_path, output_path, scan, events, cfg):
+    """Re-encode the video with every recorded region blurred."""
+    width, height, fps = scan["width"], scan["height"], scan["fps"]
+    export = cfg.get("_export", {})
+    codec = export.get("video_codec", "hevc_nvenc")
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise RuntimeError("Cannot open " + str(video_path))
+
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}",
+        "-r", str(fps), "-i", "-",
+        "-i", str(video_path),
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-c:v", codec, "-preset", str(export.get("preset", "p4")),
+        "-cq", str(export.get("cq", 23)),
+        "-pix_fmt", export.get("pixel_format", "p010le"),
+        "-c:a", "copy", "-shortest", str(output_path),
+    ]
+    print(f"🎨 Rendering blurred copy with {codec} -> {output_path}")
+    process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    # Detections indexed by the frame they were sampled on, so each one re-seeds
+    # its region exactly where the detector saw it
+    seeds = {}
+    for det in scan["detections"]:
+        number = det.get("frame")
+        if number is None:
+            number = int(round(det["timestamp"] * fps))
+        seeds.setdefault(int(number), []).append(det)
+
+    # Padding around each box, as a fraction of its size on every side. Covers
+    # detection jitter without spilling far onto the car around the plate.
+    margin = float(cfg.get("region_margin", 0.05))
+    # Only bridge the gap to the next detection. Tracking for longer lets a
+    # region drift off its subject onto whatever texture the flow latches on to,
+    # which is how outlines end up floating in trees and on the road.
+    # How long a region may free-run on the tracker after its last detection.
+    #
+    # Tracking exists only to bridge the gap between sampled frames, so when
+    # detection runs on every frame there is no gap and nothing to bridge - and
+    # tracking then only adds error. Measured on a car passing close: it crosses
+    # ~230px per frame, well past what the optical flow window can follow, so the
+    # median shift is noise. On one frame it moved a region 86px to the *right*
+    # while the car went left, dropping it on a wheel arch, where it survived
+    # alongside the correct box and blurred both.
+    #
+    # The real limit is the next frame the detectors looked at: if they examined
+    # it and did not find this subject, the subject is gone, and carrying the
+    # region past that point is guesswork. `analysed` makes that exact even when
+    # the spacing is uneven - after --recheck, part of the clip is dense and the
+    # rest is not, and one global window cannot suit both.
+    analysed = sorted(scan.get("analysed") or [])
+    if scan["sample_interval"] * fps <= 1.5:
+        default_track = 0.0
+    else:
+        default_track = scan["sample_interval"] * 1.5
+    max_track_seconds = float(cfg.get("max_track_seconds", default_track))
+
+    frame_index = 0
+    blurred_frames = 0
+    active = []          # regions currently being followed
+    prev_gray = None
+    start = time.time()
+
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            # Carry existing regions forward onto this frame
+            if prev_gray is not None and active:
+                carried = []
+                for item in active:
+                    if frame_index >= item["expires"]:
+                        continue
+                    moved = track_region(prev_gray, gray, item["region"])
+                    if moved is None:
+                        continue
+                    item["region"] = moved
+                    carried.append(item)
+                active = carried
+
+            # A fresh detection replaces whatever was being *tracked* for it. The
+            # comparison is deliberately generous: a region that has drifted off
+            # its subject no longer overlaps the box that replaces it, so a strict
+            # test left the drifted copy alive next to the new one and blurred
+            # both. Matching on grown boxes absorbs the stale one instead.
+            #
+            # Only older regions are eligible. Detections from this same frame are
+            # all current, and evicting one with another cost real coverage: a
+            # frame carrying both a plate and a smaller box inside it ended up
+            # blurring only the smaller, leaving half the plate readable.
+            for det in seeds.get(frame_index, []):
+                fresh = expand(det["region"], 0.5)
+                active = [item for item in active
+                          if item["seeded"] == frame_index
+                          or not (item["kind"] == det["kind"]
+                                  and _overlaps(expand(item["region"], 0.5), fresh))]
+                active.append({"kind": det["kind"], "region": list(det["region"]),
+                               "seeded": frame_index,
+                               "expires": _expiry(frame_index, analysed, fps,
+                                                  max_track_seconds)})
+
+            for item in active:
+                region = clamp(expand(item["region"], margin), width, height)
+                blur_region(frame, region, cfg)
+            if active:
+                blurred_frames += 1
+
+            prev_gray = gray
+            process.stdin.write(frame.tobytes())
+            frame_index += 1
+            if frame_index % 500 == 0 and scan["frame_count"]:
+                print(f"   {frame_index}/{scan['frame_count']} frames "
+                      f"({frame_index/scan['frame_count']:.0%})")
+    finally:
+        capture.release()
+        try:
+            process.stdin.close()
+        except Exception:
+            pass
+        process.wait()
+
+    if process.returncode != 0:
+        print(process.stderr.read().decode("utf-8", "ignore")[-2000:])
+        raise RuntimeError("ffmpeg failed while writing the blurred copy")
+
+    print(f"   ✓ Wrote {frame_index} frames in {time.time()-start:.0f}s "
+          f"({blurred_frames} carried a blur)")
+    return blurred_frames
+
+
+def _letterbox(image, width, height):
+    """Fit an image into a tile without stretching it.
+
+    Squashing a tall face crop into a wide tile made real faces unrecognisable on
+    the sheet, which is the one place they have to be recognisable. Returns the
+    tile and the mapping needed to draw on it: (tile, scale, dx, dy).
+    """
+    scale = min(width / image.shape[1], height / image.shape[0])
+    resized = cv2.resize(image, (max(1, int(image.shape[1] * scale)),
+                                 max(1, int(image.shape[0] * scale))),
+                         interpolation=cv2.INTER_CUBIC)
+    canvas = np.zeros((height, width, 3), np.uint8)
+    dx = (width - resized.shape[1]) // 2
+    dy = (height - resized.shape[0]) // 2
+    canvas[dy:dy + resized.shape[0], dx:dx + resized.shape[1]] = resized
+    return canvas, scale, dx, dy
+
+
+def write_contact_sheet(video_path, scan, events, destination, cfg):
+    """One image showing every detection, so all of them can be judged at a glance.
+
+    Sampling a handful of crops hides the failures that matter: a white roadside
+    structure read as a plate, and a whole SUV returned as one box, both survived
+    a five-crop spot check and were obvious the moment every detection was laid
+    out together. Green marks what will be blurred, red what was left alone.
+    """
+    tile_w = int(cfg.get("contact_tile_width", 300))
+    tile_h = int(cfg.get("contact_tile_height", 260))
+    columns = int(cfg.get("contact_sheet_columns", 4))
+    max_tiles = int(cfg.get("contact_sheet_max_tiles", 60))
+
+    entries = []
+    for event in events:
+        first = event["points"][0]
+        entries.append({"t": event["start"], "frame": first.get("frame"),
+                        "region": first["region"], "kept": True,
+                        "label": "{} {:.2f}".format(event["kind"], event["max_score"]),
+                        "note": ""})
+    for item in scan.get("skipped", []):
+        entries.append({"t": item["timestamp"], "frame": item.get("frame"),
+                        "region": item["region"], "kept": False,
+                        "label": "{} {:.2f}".format(item["kind"], item["score"]),
+                        "note": item.get("skip_reason", "")})
+    if not entries:
+        print("   nothing detected - no contact sheet written")
+        return None
+
+    entries.sort(key=lambda e: (not e["kept"], e["t"]))
+    truncated = max(0, len(entries) - max_tiles)
+    entries = entries[:max_tiles]
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return None
+    fps = scan["fps"]
+    tiles = []
+    for index, entry in enumerate(entries):
+        # Seek by the recorded frame index, never by timestamp. int(42.083 * 24)
+        # is 1009, but the detector looked at frame 1010, and one frame of dashcam
+        # motion is enough to put a different thing under the box - which made
+        # this sheet, the tool used to judge the detector, report real faces as
+        # blank sky and get them thrown out.
+        number = entry.get("frame")
+        if number is None:
+            number = int(round(entry["t"] * fps))
+        capture.set(cv2.CAP_PROP_POS_FRAMES, int(number))
+        ok, frame = capture.read()
+        if not ok:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in entry["region"])
+        pad = max(8, int(max(x2 - x1, y2 - y1) * 0.6))
+        crop = frame[max(0, y1 - pad):min(frame.shape[0], y2 + pad),
+                     max(0, x1 - pad):min(frame.shape[1], x2 + pad)]
+        if crop.size == 0:
+            continue
+        tile, scale, dx, dy = _letterbox(crop, tile_w, tile_h)
+        # Outline the detection itself, so a tile shows both what was found and
+        # enough around it to tell whether the box is on the right thing
+        ox = int((x1 - max(0, x1 - pad)) * scale) + dx
+        oy = int((y1 - max(0, y1 - pad)) * scale) + dy
+        cv2.rectangle(tile, (ox, oy),
+                      (ox + int((x2 - x1) * scale), oy + int((y2 - y1) * scale)),
+                      (0, 220, 220), 1)
+        colour = (0, 200, 0) if entry["kept"] else (0, 0, 220)
+        header = "{} {} {}s {}px".format(index, entry["label"],
+                                         round(entry["t"], 1), x2 - x1)
+        cv2.rectangle(tile, (0, 0), (tile_w, 18), (0, 0, 0), -1)
+        cv2.putText(tile, header[:44], (3, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                    (255, 255, 255), 1)
+        if entry["note"]:
+            cv2.rectangle(tile, (0, tile_h - 16), (tile_w, tile_h), (0, 0, 0), -1)
+            cv2.putText(tile, entry["note"][:44], (3, tile_h - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 200, 200), 1)
+        tiles.append(cv2.copyMakeBorder(tile, 3, 3, 3, 3, cv2.BORDER_CONSTANT,
+                                        value=colour))
+    capture.release()
+    if not tiles:
+        return None
+
+    blank = np.zeros_like(tiles[0])
+    while len(tiles) % columns:
+        tiles.append(blank)
+    rows = [cv2.hconcat(tiles[i:i + columns]) for i in range(0, len(tiles), columns)]
+    sheet = cv2.vconcat(rows)
+
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(destination), sheet)
+    kept = sum(1 for e in entries if e["kept"])
+    print("🖼  Contact sheet: {} ({} blurred, {} left alone{})".format(
+        destination, kept, len(entries) - kept,
+        ", {} more not shown".format(truncated) if truncated else ""))
+    return destination
+
+
+def _timestamp(seconds):
+    return f"{int(seconds)//60}:{seconds%60:05.2f}"
+
+
+def print_report(events, scan):
+    if not events:
+        print("\n✅ Nothing detected - no faces or plates found, nothing blurred")
+        return
+    faces = [e for e in events if e["kind"] == "face"]
+    plates = [e for e in events if e["kind"] == "plate"]
+    print(f"\n🕵️  Blur applied in {len(events)} place(s): "
+          f"{len(faces)} face region(s), {len(plates)} plate region(s)")
+    header = f"{'kind':<7} {'start':>9} {'end':>9} {'dur':>7}  {'region x1,y1,x2,y2':<26} conf"
+    print(header)
+    print("-" * len(header))
+    for event in events:
+        x1, y1, x2, y2 = (int(v) for v in event["region"])
+        box = f"{x1},{y1},{x2},{y2}"
+        print(f"{event['kind']:<7} {_timestamp(event['start']):>9} "
+              f"{_timestamp(event['blur_until']):>9} {event['duration']:>6.1f}s  "
+              f"{box:<26} {event['max_score']:.2f}")
+    print("-" * len(header))
+    # Union, not sum: several subjects are usually on screen at once, and adding
+    # their durations reported "4.0s of 3s"
+    spans = sorted((e["start"], e["blur_until"]) for e in events)
+    covered = 0.0
+    open_start = open_end = None
+    for start, end in spans:
+        if open_end is None or start > open_end:
+            if open_end is not None:
+                covered += open_end - open_start
+            open_start, open_end = start, end
+        else:
+            open_end = max(open_end, end)
+    if open_end is not None:
+        covered += open_end - open_start
+    total = scan["frame_count"] / max(scan["fps"], 1)
+    covered = min(covered, total)      # a hold running past the last frame is not extra footage
+    print(f"blurred time: {covered:.1f}s of {total:.0f}s ({covered/max(total,1):.1%}), "
+          f"{len(events)} subject(s)")
+
+
+def main():
+    # Windows picks cp1252 when stdout is a pipe or a file, and the progress lines
+    # carry emoji, so redirecting the output killed the run before it started.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(
+        description="Blur faces and licence plates, and report where the blur landed")
+    parser.add_argument("--video", required=True, help="Source video")
+    parser.add_argument("--output", default=None,
+                        help="Blurred copy (default: <output folder>/<name>_blurred.mp4)")
+    parser.add_argument("--report", default=None,
+                        help="Report JSON (default: <output folder>/blur_report_<name>.json)")
+    parser.add_argument("--config", default="project_config.json", help="Project config JSON")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Detect and report only - do not render a video")
+    parser.add_argument("--no-faces", dest="faces", action="store_false", default=True,
+                        help="Skip face blurring")
+    parser.add_argument("--no-plates", dest="plates", action="store_false", default=True,
+                        help="Skip licence plate blurring")
+    parser.add_argument("--sample-interval", type=float, default=None,
+                        help="Seconds between detection frames, 0 for every frame")
+    parser.add_argument("--every-frame", action="store_true",
+                        help="Detect on every frame - no sampling gap, ~5x slower")
+    parser.add_argument("--recheck", default=None, metavar="SPANS",
+                        help="Re-examine every frame in these spans with relaxed "
+                             "thresholds, e.g. 0:34-0:35.5,41.2-42. Pair with "
+                             "--from-report to skip re-scanning the rest")
+    parser.add_argument("--blur", choices=["pixelate", "gaussian"], default=None,
+                        help="Blur style (default pixelate)")
+    parser.add_argument("--debug-boxes", action="store_true",
+                        help="Draw outlines instead of blurring, to check the geometry")
+    parser.add_argument("--contact-sheet", nargs="?", const=True, default=None,
+                        metavar="PATH",
+                        help="Write one image showing every detection for review "
+                             "(green = blurred, red = left alone)")
+    parser.add_argument("--from-report", default=None, metavar="PATH",
+                        help="Reuse detections from a previous report instead of "
+                             "scanning again")
+    parser.add_argument("--exclude", default=None, metavar="LIST",
+                        help="Comma-separated contact-sheet indices to drop, for "
+                             "false positives spotted during review")
+    parser.add_argument("--fast", action="store_true",
+                        help="Trade recall for speed: no crop passes, coarser tiling, "
+                             "sparser sampling (~4x quicker, misses distant plates)")
+    args = parser.parse_args()
+
+    video_path = Path(args.video).resolve()
+    if not video_path.exists():
+        print(f"❌ Video not found: {video_path}")
+        sys.exit(1)
+
+    project = load_config(args.config)
+    cfg = dict(project.get("privacy", {}))
+    cfg["_export"] = project.get("export", {})
+    cfg["blur_faces"] = args.faces
+    cfg["blur_plates"] = args.plates
+    if args.sample_interval is not None:
+        cfg["sample_interval"] = args.sample_interval
+    if args.every_frame:
+        cfg["sample_interval"] = 0
+    if args.blur:
+        cfg["pixelate"] = (args.blur == "pixelate")
+    cfg["_debug_boxes"] = args.debug_boxes
+    if args.fast:
+        cfg.update({"face_crop_pass": False, "plate_crop_pass": False,
+                    "plate_tile_cols": 3, "plate_tile_rows": 2,
+                    "plate_tile_overlap": 0.2, "sample_interval": 0.5})
+        print("⚡ Fast mode: crop passes off, coarser tiles, 0.5s sampling")
+    cfg.setdefault("sample_interval", 0.5)
+
+    root = output_paths.output_root(video_path, project, create=True)
+    output_file = Path(args.output) if args.output else root / f"{video_path.stem}_blurred.mp4"
+    report_file = Path(args.report) if args.report else root / f"blur_report_{video_path.stem}.json"
+
+    previous = None
+    spans = parse_timespans(args.recheck) if args.recheck else None
+    if args.from_report:
+        previous, scan = scan_from_report(args.from_report)
+        print(f"♻️  Reusing detections from {args.from_report} "
+              f"({len(scan['detections'])} detections, no re-scan)")
+    else:
+        scan = detect_regions(video_path, cfg)
+    if spans:
+        recheck_spans(video_path, cfg, spans, scan)
+    if not args.from_report or spans:
+        # Rescue reads the whole scan, so it has to run after a recheck has put
+        # its frames in - otherwise a newly found plate cannot pull in the
+        # frames either side of it
+        rescue_confirmed(scan, cfg)
+    bridge_gaps(scan, cfg)
+
+    events = group_events(scan, cfg)
+    events, unsupported = drop_unsupported(events, scan, cfg)
+    scan["skipped"].extend(unsupported)
+
+    excluded = set()
+    if args.exclude:
+        excluded = {int(part) for part in args.exclude.replace(" ", "").split(",")
+                    if part.isdigit()}
+    events, hand_dropped = apply_exclusions(events, scan, excluded)
+    scan["skipped"].extend(hand_dropped)
+
+    print_report(events, scan)
+
+    sheet_path = None
+    if args.contact_sheet:
+        sheet_path = (root / f"blur_contact_{video_path.stem}.png"
+                      if args.contact_sheet is True else Path(args.contact_sheet))
+        sheet_path = write_contact_sheet(video_path, scan, events, sheet_path, cfg)
+
+    report = {
+        "video": str(video_path),
+        "output": None if args.dry_run else str(output_file),
+        "faces_enabled": cfg["blur_faces"],
+        "plates_enabled": cfg["blur_plates"],
+        "sample_interval": cfg["sample_interval"],
+        "detector": {
+            "faces": scan.get("face_detector", "off"),
+            "plates": "YOLOv11 tiled " + PLATE_MODEL.name if cfg["blur_plates"] else "off",
+        },
+        "events": events,
+        "scan": {k: scan[k] for k in
+                 ("width", "height", "fps", "frame_count", "sample_interval")
+                 if k in scan},
+        "analysed": _as_ranges(scan.get("analysed") or []),
+        "contact_sheet": str(sheet_path) if sheet_path else None,
+        "skipped": scan["skipped"],
+        "summary": {
+            "face_regions": sum(1 for e in events if e["kind"] == "face"),
+            "plate_regions": sum(1 for e in events if e["kind"] == "plate"),
+            "blurred_seconds": round(sum(e["duration"] for e in events), 2),
+            "skipped_too_small": sum(1 for s in scan["skipped"]
+                                     if "too small" in s.get("skip_reason", "")),
+            "skipped_not_legible": sum(1 for s in scan["skipped"]
+                                       if "not legible" in s.get("skip_reason", "")),
+        },
+    }
+
+    if not args.dry_run and events:
+        report["summary"]["blurred_frames"] = render(
+            video_path, output_file, scan, events, cfg)
+    elif not args.dry_run:
+        print("\nNothing to blur - no copy written")
+
+    report_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(report_file, "w") as f:
+        json.dump(report, f, indent=2)
+    print(f"\n📄 Report: {report_file}")
+
+
+if __name__ == "__main__":
+    main()
