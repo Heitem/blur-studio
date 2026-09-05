@@ -15,10 +15,11 @@ import cv2
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRectF, QPointF
 from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut)
-from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFileDialog,
-                               QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QMainWindow, QMessageBox, QProgressBar, QPushButton,
-                               QSlider, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
+                               QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
+                               QListWidget, QListWidgetItem, QMainWindow,
+                               QMessageBox, QProgressBar, QPushButton, QSlider,
+                               QVBoxLayout, QWidget)
 
 import blur_privacy as bp
 
@@ -202,7 +203,7 @@ class Canvas(QWidget):
 
     snapRequested = Signal(float, float)
     boxDrawn = Signal(QRectF)
-    picked = Signal(int)
+    picked = Signal(int, bool)          # index, and whether to add to the selection
     boxMoved = Signal(int, QRectF)
 
     HANDLE = 9
@@ -214,7 +215,8 @@ class Canvas(QWidget):
         self.pixmap = None
         self.source = (0, 0)
         self.boxes = []
-        self.selected = -1
+        self.selected = -1              # the one with handles, that drags
+        self.marked = set()             # everything selected, including that one
         self.adding = False
         self._scale = 1.0
         self._origin = QPointF(0, 0)
@@ -233,9 +235,10 @@ class Canvas(QWidget):
         self.pixmap = QPixmap.fromImage(image.copy())
         self.update()
 
-    def show_boxes(self, boxes, selected=-1):
+    def show_boxes(self, boxes, selected=-1, marked=()):
         self.boxes = boxes
         self.selected = selected
+        self.marked = set(marked)
         self.update()
 
     # -- coordinate mapping -------------------------------------------------
@@ -276,8 +279,9 @@ class Canvas(QWidget):
             colour = (MANUAL_COLOUR if source == "manual"
                       else KIND_COLOUR.get(kind, QColor(255, 255, 255)))
             chosen = index == self.selected
-            painter.setPen(QPen(colour, 3 if chosen else 2,
-                                Qt.SolidLine if chosen else Qt.DashLine))
+            picked = chosen or index in self.marked
+            painter.setPen(QPen(colour, 3 if picked else 2,
+                                Qt.SolidLine if picked else Qt.DashLine))
             rect = self.to_view(box)
             painter.drawRect(rect)
             if chosen:
@@ -305,19 +309,20 @@ class Canvas(QWidget):
         if self.adding:
             self._drag = ("new", event.position(), event.position())
             return
+        additive = bool(event.modifiers() & Qt.ControlModifier)
         for index, _kind, _source, box in reversed(self.boxes):
             rect = self.to_view(box)
             for number, corner in enumerate(self._corners(rect)):
                 if (corner - event.position()).manhattanLength() <= self.HANDLE:
                     self._drag = ("resize", index, number, list(box))
-                    self.picked.emit(index)
+                    self.picked.emit(index, additive)
                     return
             if rect.contains(event.position()):
                 self._drag = ("move", index, self.to_source(event.position()),
                               list(box))
-                self.picked.emit(index)
+                self.picked.emit(index, additive)
                 return
-        self.picked.emit(-1)
+        self.picked.emit(-1, additive)
 
     def mouseMoveEvent(self, event):
         if not self._drag:
@@ -570,7 +575,8 @@ class Studio(QMainWindow):
         self.cfg = bp.load_config(HERE / "project_config.json")["privacy"]
         self.job = None
         self.snapper = None
-        self.selected = -1
+        self.selected = -1          # the region with handles, that drags
+        self.selection = []         # every selected region, in list order
         self.pending_report = None
 
         self.canvas = Canvas()
@@ -612,7 +618,14 @@ class Studio(QMainWindow):
         self.hold.setSuffix(" s each way")
 
         self.events_list = QListWidget()
+        self.events_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.events_list.currentRowChanged.connect(self.list_picked)
+        self.events_list.itemSelectionChanged.connect(self.list_selection_changed)
+        self.delete_button = QPushButton("Delete selected  (Del)")
+        self.delete_button.clicked.connect(self.delete_selected)
+        select_all = QPushButton("Select all")
+        select_all.clicked.connect(self.select_all)
+        self.select_all_button = select_all
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         self.log = QLabel("")
@@ -654,11 +667,10 @@ class Studio(QMainWindow):
         left.addWidget(self.log)
 
         right = QVBoxLayout()
-        right.addWidget(QLabel("Blur regions"))
+        right.addWidget(QLabel("Blur regions   (Ctrl-click or Shift-click for several)"))
         right.addWidget(self.events_list, 1)
-        delete = QPushButton("Delete selected  (Del)")
-        delete.clicked.connect(self.delete_selected)
-        right.addWidget(delete)
+        right.addWidget(self.select_all_button)
+        right.addWidget(self.delete_button)
 
         panel = QWidget()
         panel.setLayout(right)
@@ -723,7 +735,7 @@ class Studio(QMainWindow):
             return
         self.regions.blank(self.video)
         self.report_path = None
-        self.selected = -1
+        self.selection, self.selected = [], -1
         self.slider.setEnabled(True)
         self.slider.setRange(0, max(0, self.video.count - 1))
         self.slider.setValue(0)
@@ -750,7 +762,7 @@ class Studio(QMainWindow):
                                  f"Could not read report:\n{error}")
             return
         self.report_path = path
-        self.selected = -1
+        self.selection, self.selected = [], -1
         self.refresh_list()
         self.redraw()
         self.note(f"Loaded {len(self.regions.events)} regions from {path.name}")
@@ -797,7 +809,7 @@ class Studio(QMainWindow):
         boxes = [(index, self.regions.events[index]["kind"],
                   self.regions.events[index].get("source", "auto"), box)
                  for index, box in self.regions.at(moment)]
-        self.canvas.show_boxes(boxes, self.selected)
+        self.canvas.show_boxes(boxes, self.selected, self.selection)
 
     def slider_moved(self, value):
         if self.video and value != self.video.index:
@@ -865,6 +877,7 @@ class Studio(QMainWindow):
     def snapped(self, event):
         self.snapper = None
         self.selected = self.regions.add(event)
+        self.selection = [self.selected]
         self.refresh_list()
         self.redraw()
         self.note(f"Added a {event['kind']} blur over {event['duration']:.1f}s "
@@ -882,22 +895,66 @@ class Studio(QMainWindow):
                              "region": box}],
                  "blur_until": round(moment, 3), "duration": 0.0}
         self.selected = self.regions.add(event)
+        self.selection = [self.selected]
         self.refresh_list()
         self.redraw()
         self.note("Added a box on this frame only - click instead of dragging to "
                   "follow it through the shot")
 
-    def pick(self, index):
-        self.selected = index
-        self.events_list.blockSignals(True)
-        self.events_list.setCurrentRow(index)
-        self.events_list.blockSignals(False)
+    def pick(self, index, additive=False):
+        if additive and index >= 0:
+            if index in self.selection:
+                self.selection.remove(index)
+                if self.selected == index:
+                    self.selected = self.selection[-1] if self.selection else -1
+            else:
+                self.selection.append(index)
+                self.selected = index
+        elif index < 0:
+            self.selection, self.selected = [], -1
+        else:
+            self.selection, self.selected = [index], index
+        self._sync_list_selection()
         self.redraw()
 
+    def _sync_list_selection(self):
+        self.events_list.blockSignals(True)
+        self.events_list.clearSelection()
+        for index in self.selection:
+            item = self.events_list.item(index)
+            if item:
+                item.setSelected(True)
+        if self.selected >= 0:
+            self.events_list.setCurrentRow(self.selected)
+        self.events_list.blockSignals(False)
+        self._update_delete_button()
+
+    def list_selection_changed(self):
+        self.selection = sorted(index.row()
+                                for index in self.events_list.selectedIndexes())
+        if self.selected not in self.selection:
+            self.selected = self.selection[-1] if self.selection else -1
+        self._update_delete_button()
+        self.redraw()
+
+    def _update_delete_button(self):
+        count = len(self.selection)
+        self.delete_button.setText(
+            "Delete selected  (Del)" if count <= 1
+            else f"Delete {count} selected  (Del)")
+        self.delete_button.setEnabled(count > 0)
+
+    def select_all(self):
+        self.events_list.selectAll()
+        self.events_list.setFocus()
+
     def list_picked(self, row):
+        """Moving the current row jumps the video to where that region starts."""
         if row < 0 or row >= len(self.regions.events) or not self.video:
             return
         self.selected = row
+        if row not in self.selection:
+            self.selection = [row]
         self.slider.setValue(
             int(self.regions.events[row]["start"] * self.video.fps))
 
@@ -908,13 +965,16 @@ class Studio(QMainWindow):
         self.redraw()
 
     def delete_selected(self):
-        if self.selected < 0:
+        if not self.selection:
             return
-        self.regions.remove(self.selected)
-        self.selected = -1
+        count = len(self.selection)
+        # Highest index first, so removing one does not renumber the next
+        for index in sorted(self.selection, reverse=True):
+            self.regions.remove(index)
+        self.selection, self.selected = [], -1
         self.refresh_list()
         self.redraw()
-        self.note("Removed")
+        self.note(f"Removed {count} region{'s' if count != 1 else ''}")
 
     def refresh_list(self):
         self.events_list.blockSignals(True)
@@ -927,8 +987,15 @@ class Studio(QMainWindow):
             if event.get("source") == "manual":
                 item.setForeground(MANUAL_COLOUR)
             self.events_list.addItem(item)
+        self.selection = [i for i in self.selection
+                          if 0 <= i < len(self.regions.events)]
+        for index in self.selection:
+            self.events_list.item(index).setSelected(True)
+        if self.selected >= len(self.regions.events):
+            self.selected = -1
         self.events_list.setCurrentRow(self.selected)
         self.events_list.blockSignals(False)
+        self._update_delete_button()
 
     # -- detection and rendering -------------------------------------------
     def note(self, text):
