@@ -972,6 +972,73 @@ def plate_text_on(detector, frame, box, cfg, frame_size):
     return found
 
 
+def complete_plate_box(detector, frame, region, cfg, frame_size):
+    """Grow a plate box sideways onto characters the detector cut off.
+
+    Moroccan plates read `digits | letter | region`, and the plate model - trained
+    on single-block European plates - takes the first separator bar for the edge
+    of the plate. On the van at 41:59 it returned 81px of a 112px plaque, four
+    frames running: `98360` blurred, the trailing letter and `6` left sharp.
+
+    Widening by aspect cannot fix that, because the missing part is all on one
+    side. Growing symmetrically to the plate's true 2.67 aspect still stops 9px
+    short of the last digit while spilling 40px onto the van. The text detector
+    already in the pipeline finds those trailing glyphs directly - 0.96 to 0.98
+    confidence on every frame measured - so the box is completed onto characters
+    that are actually there instead of onto an assumption about shape.
+
+    Only boxes that look clipped are examined, which keeps the cost off the ~72%
+    of detections that already cover the whole plaque.
+    """
+    if detector is None or not cfg.get("complete_plate_box", True):
+        return region, False
+
+    x1, y1, x2, y2 = region
+    box_w, box_h = x2 - x1, y2 - y1
+    if box_w < 8 or box_h < 4:
+        return region, False
+    if box_w / box_h >= float(cfg.get("complete_below_aspect", 2.6)):
+        return region, False              # already plaque-shaped
+
+    reach = box_w * float(cfg.get("complete_reach", 1.0))
+    pad_y = box_h * 0.5
+    frame_h, frame_w = frame.shape[:2]
+    cx1, cy1 = int(max(0, x1 - reach)), int(max(0, y1 - pad_y))
+    cx2, cy2 = int(min(frame_w, x2 + reach)), int(min(frame_h, y2 + pad_y))
+    crop = frame[cy1:cy2, cx1:cx2]
+    if crop.size == 0:
+        return region, False
+
+    min_conf = float(cfg.get("complete_min_confidence", 0.8))
+    lo_ratio = float(cfg.get("complete_height_ratio_min", 0.35))
+    hi_ratio = float(cfg.get("complete_height_ratio_max", 1.6))
+    # The band a glyph on this plate has to sit in. Without it the "RENAULT"
+    # badge below the plate and the model name beside it are both text on the
+    # same vehicle, and both would drag the box off the plate.
+    band_lo, band_hi = y1 - box_h * 0.25, y2 + box_h * 0.25
+
+    grown = list(region)
+    for (a, b, c, d), confidence in text_boxes(detector, crop):
+        if confidence < min_conf:
+            continue
+        glyph = [a + cx1, b + cy1, c + cx1, d + cy1]
+        height = glyph[3] - glyph[1]
+        if height < 2 or not lo_ratio <= height / box_h <= hi_ratio:
+            continue
+        centre = (glyph[1] + glyph[3]) / 2.0
+        if not band_lo <= centre <= band_hi:
+            continue
+        grown = _union(grown, glyph)
+
+    # A cap, so that one stray box on a neighbouring vehicle cannot turn a plate
+    # into a banner across the frame
+    limit = box_w * float(cfg.get("complete_max_growth", 2.2))
+    if grown[2] - grown[0] > limit:
+        return region, False
+    changed = int(grown[2] - grown[0]) != int(box_w)
+    return (grown, changed) if changed else (region, False)
+
+
 def presumed_plate_zone(box, frame_size, cfg):
     """Where a plate has to be on this vehicle, when none was detected.
 
@@ -1066,8 +1133,18 @@ def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped):
             continue
 
         keep, measured = legibility(kind, region, frame, cfg, carrier)
+        completed = False
+        if keep and kind == "plate":
+            # Completion is a coverage fix, not a decision. Every gate above
+            # judged the detector's own box, so growing it here cannot change
+            # what was kept, or the reason recorded for what was not.
+            region, completed = complete_plate_box(text_detector, frame, region,
+                                                   cfg, (width, height))
+            region = clamp(region, width, height)
         record = _record(kind, timestamp, index, score, region)
         record.update(measured)
+        if completed:
+            record["completed"] = True
         (detections if keep else skipped).append(record)
 
     # Anything the plate detector could not find on a vehicle close enough to be
@@ -1553,6 +1630,8 @@ def group_events(scan, cfg):
             point["presumed"] = True
         if det.get("from_text"):
             point["from_text"] = True
+        if det.get("completed"):
+            point["completed"] = True
         if match:
             match["end"] = det["timestamp"]
             match["count"] += 1
