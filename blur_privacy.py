@@ -2314,6 +2314,10 @@ def main():
     parser.add_argument("--patch-into", default=None, metavar="BLURRED",
                         help="Rebuild only the --recheck spans and splice them "
                              "into this existing blurred video, copying the rest")
+    parser.add_argument("--patch-spans", default=None, metavar="SPANS",
+                        help="With --patch-into, rebuild these spans from the "
+                             "report exactly as it stands, without re-analysing "
+                             "them - this is how hand-edited regions are kept")
     parser.add_argument("--recheck", default=None, metavar="SPANS",
                         help="Re-examine every frame in these spans with relaxed "
                              "thresholds, e.g. 0:34-0:35.5,41.2-42. Pair with "
@@ -2367,6 +2371,10 @@ def main():
 
     previous = None
     spans = parse_timespans(args.recheck) if args.recheck else None
+    # Spans to rebuild but *not* re-examine. Re-analysing a span throws away
+    # anything a person put there by hand, so editing regions and patching them
+    # back in needs a way to say "rebuild these, do not look again".
+    keep_spans = parse_timespans(args.patch_spans) if args.patch_spans else None
     if args.from_report:
         previous, scan = scan_from_report(args.from_report)
         print(f"♻️  Reusing detections from {args.from_report} "
@@ -2430,9 +2438,12 @@ def main():
     }
 
     if not args.dry_run and events and args.patch_into:
-        if not spans:
-            raise SystemExit('--patch-into needs --recheck to say which spans to rebuild')
-        patch_into(args.patch_into, video_path, scan, events, cfg, spans, output_file)
+        targets = (spans or []) + (keep_spans or [])
+        if not targets:
+            raise SystemExit('--patch-into needs --recheck or --patch-spans to '
+                             'say which spans to rebuild')
+        patch_into(args.patch_into, video_path, scan, events, cfg, targets,
+                   output_file)
     elif not args.dry_run and events:
         report["summary"]["blurred_frames"] = render(
             video_path, output_file, scan, events, cfg)
