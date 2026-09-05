@@ -918,6 +918,43 @@ def text_boxes(detector, image):
     return results
 
 
+def _band_text(detector, frame, box, cfg, lo_depth, hi_depth):
+    """Text in a vehicle's plate band, looked at closely enough to read it.
+
+    PP-OCR works at a fixed 736px input, so handing it a whole vehicle *shrinks*
+    the plate instead of showing it. Measured on the van at 42:00: on the carrier
+    crop the model scaled by 0.98-1.37 and returned a fragment of the digits on
+    two frames and nothing at all on a third. Cropping to the band where a plate
+    can be and sweeping it in overlapping tiles scales the same plate up by 2.3x,
+    and the trailing character - the one that was being left readable - comes back
+    on five of those six frames at 0.95-0.98.
+    """
+    left, top, right, bottom = (int(v) for v in box)
+    carrier_h = bottom - top
+    y1 = max(0, top + int(carrier_h * lo_depth))
+    y2 = min(frame.shape[0], top + int(carrier_h * hi_depth))
+    left, right = max(0, left), min(frame.shape[1], right)
+    if y2 - y1 < 8 or right - left < 8:
+        return []
+
+    tile = max(64, int(cfg.get("text_tile_width", 320)))
+    overlap = min(0.9, max(0.0, float(cfg.get("text_tile_overlap", 0.3))))
+    width = right - left
+    step = max(1, int(tile * (1.0 - overlap)))
+    starts = list(range(left, max(left + 1, right - tile + 1), step))
+    if not starts or starts[-1] + tile < right:
+        starts.append(max(left, right - tile))
+
+    found = []
+    for x in starts:
+        crop = frame[y1:y2, x:min(right, x + tile)]
+        if crop.size == 0:
+            continue
+        for (a, b, c, d), confidence in text_boxes(detector, crop):
+            found.append(([a + x, b + y1, c + x, d + y1], confidence))
+    return found
+
+
 def plate_text_on(detector, frame, box, cfg, frame_size):
     """Text on this vehicle that sits where a plate sits and is shaped like one.
 
@@ -938,10 +975,6 @@ def plate_text_on(detector, frame, box, cfg, frame_size):
         scale = frame_size[0] / reference
     if carrier_w < float(cfg.get("text_min_carrier_width_px", 150)) * scale:
         return []
-    crop = frame[max(0, top):bottom, max(0, left):right]
-    if crop.size == 0:
-        return []
-
     lo_depth = float(cfg.get("presume_zone_top", 0.5))
     hi_depth = float(cfg.get("presume_zone_bottom", 0.95))
     # Text too small to be a plate is the reflective hazard panels on a truck
@@ -954,22 +987,87 @@ def plate_text_on(detector, frame, box, cfg, frame_size):
     min_conf = float(cfg.get("text_min_confidence", 0.5))
     margin = float(cfg.get("text_box_margin", 0.25))
 
-    found = []
-    for (x1, y1, x2, y2), confidence in text_boxes(detector, crop):
+    # A plate is one row of text, but PP-OCR returns it as several boxes - it
+    # split `98360 | letter | 6` into a 53px box and a 7px box - so the row is
+    # rebuilt before it is judged. Filtering the fragments individually is what
+    # left plates half covered: `text_min_width_px` threw the 7px box away and
+    # the trailing character stayed sharp on 6 of 13 frames at 42:00.
+    candidates = []
+    for (x1, y1, x2, y2), confidence in _band_text(detector, frame, box, cfg,
+                                                   lo_depth, hi_depth):
         if confidence < min_conf:
             continue
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            continue
+        candidates.append(([x1 - left, y1 - top, x2 - left, y2 - top], confidence))
+
+    found = []
+    for group, confidence in _text_rows(candidates, cfg):
+        x1, y1, x2, y2 = group["region"]
         width, height = x2 - x1, y2 - y1
-        if width < max(2.0, min_width) or height < 2:
+        # The width floor applies to the row, not to its pieces, but the row
+        # still has to *contain* a piece that clears it. That is what keeps the
+        # reflective hazard markers on a truck tailgate out: they sit in a line
+        # at one height and would merge happily, but at 12px not one of them is
+        # plate-sized, where a plate always carries its digit block.
+        if width < max(2.0, min_width) or group["widest"] < min_width:
             continue
         if not lo_aspect <= width / height <= hi_aspect:
             continue
         depth = ((y1 + y2) / 2.0) / max(1.0, carrier_h)
         if not lo_depth <= depth <= hi_depth:
             continue
-        # The box hugs the characters; a plate is a little larger than its text
-        region = expand([x1 + left, y1 + top, x2 + left, y2 + top], margin)
-        found.append((region, confidence))
-    return found
+        # A single box hugs its characters and needs the full margin; a rebuilt
+        # row already spans the plate end to end, so it needs much less
+        pad = margin if group["count"] == 1 else float(
+            cfg.get("text_merged_margin", 0.10))
+        region = expand([x1 + left, y1 + top, x2 + left, y2 + top], pad)
+        found.append((region, confidence, width))
+
+    # A vehicle shows one plate, and reading the band closely enough to find the
+    # plate also finds the manufacturer's badge and the model name next to it. On
+    # the van at 42:00 the plate came back 127-130px wide against 41-57px for the
+    # badges, so the widest row is the plate and the rest is bodywork lettering
+    # that does not need hiding.
+    if found and cfg.get("text_best_row_only", True):
+        found = [max(found, key=lambda item: (item[2], item[1]))]
+    return [(region, confidence) for region, confidence, _ in found]
+
+
+def _text_rows(candidates, cfg):
+    """Group text boxes that read as one line of text on one surface."""
+    overlap_min = float(cfg.get("text_merge_band_overlap", 0.5))
+    ratio_max = float(cfg.get("text_merge_height_ratio", 2.5))
+    gap_max = float(cfg.get("text_merge_gap_heights", 3.0))
+
+    rows = []
+    for box, confidence in sorted(candidates, key=lambda item: item[0][0]):
+        x1, y1, x2, y2 = box
+        height = y2 - y1
+        for row in rows:
+            rx1, ry1, rx2, ry2 = row["region"]
+            row_h = ry2 - ry1
+            # Same band: the two overlap vertically, by enough of the shorter
+            shared = min(y2, ry2) - max(y1, ry1)
+            if shared < overlap_min * min(height, row_h):
+                continue
+            # Same size of lettering, so a number plate does not absorb the
+            # manufacturer's name printed above it
+            tall, short = max(height, row_h), min(height, row_h)
+            if tall / max(1.0, short) > ratio_max:
+                continue
+            # Close enough along the row to be the same line of text
+            if x1 - rx2 > gap_max * tall:
+                continue
+            row["region"] = _union(row["region"], box)
+            row["widest"] = max(row["widest"], x2 - x1)
+            row["count"] += 1
+            row["score"] = max(row["score"], confidence)
+            break
+        else:
+            rows.append({"region": list(box), "widest": x2 - x1,
+                         "count": 1, "score": confidence})
+    return [(row, row["score"]) for row in rows]
 
 
 def complete_plate_box(detector, frame, region, cfg, frame_size):
