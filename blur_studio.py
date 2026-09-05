@@ -598,10 +598,14 @@ class Studio(QMainWindow):
 
         self.back_5s = self._transport_button(
             "<< 5s", "Back five seconds  (Shift+Left)", lambda: self.skip(-5))
+        self.back_1s = self._transport_button(
+            "< 1s", "Back one second  (Ctrl+Left)", lambda: self.skip(-1))
         self.back_frame = self._transport_button(
             "< Frame", "Previous frame  (Left)", lambda: self.step(-1))
         self.next_frame_button = self._transport_button(
             "Frame >", "Next frame  (Right)", lambda: self.step(1))
+        self.forward_1s = self._transport_button(
+            "1s >", "Forward one second  (Ctrl+Right)", lambda: self.skip(1))
         self.forward_5s = self._transport_button(
             "5s >>", "Forward five seconds  (Shift+Right)", lambda: self.skip(5))
 
@@ -645,8 +649,9 @@ class Studio(QMainWindow):
 
     def _build_layout(self):
         transport = QHBoxLayout()
-        for widget in (self.back_5s, self.back_frame, self.play_button,
-                       self.next_frame_button, self.forward_5s,
+        for widget in (self.back_5s, self.back_1s, self.back_frame,
+                       self.play_button, self.next_frame_button,
+                       self.forward_1s, self.forward_5s,
                        self.slider, self.clock):
             transport.addWidget(widget)
 
@@ -704,6 +709,8 @@ class Studio(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Space), self, self.toggle_play)
         QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.step(-1))
         QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.step(1))
+        QShortcut(QKeySequence("Ctrl+Left"), self, lambda: self.skip(-1))
+        QShortcut(QKeySequence("Ctrl+Right"), self, lambda: self.skip(1))
         QShortcut(QKeySequence("Shift+Left"), self, lambda: self.skip(-5))
         QShortcut(QKeySequence("Shift+Right"), self, lambda: self.skip(5))
         QShortcut(QKeySequence(Qt.Key_Delete), self, self.delete_selected)
