@@ -1070,23 +1070,30 @@ def _text_rows(candidates, cfg):
     return [(row, row["score"]) for row in rows]
 
 
-def complete_plate_box(detector, frame, region, cfg, frame_size):
+def complete_plate_box(detector, frame, region, cfg, frame_size, from_text=False):
     """Grow a plate box sideways onto characters the detector cut off.
 
     Moroccan plates read `digits | letter | region`, and the plate model - trained
     on single-block European plates - takes the first separator bar for the edge
-    of the plate. On the van at 41:59 it returned 81px of a 112px plaque, four
-    frames running: `98360` blurred, the trailing letter and `6` left sharp.
+    of the plate. On the van at 41:59 it returned 81px of a 112px plaque: `98360`
+    blurred, the trailing letter and `6` left sharp. The text fallback clips the
+    same plate the same way, because PP-OCR returns each character group as its
+    own box.
 
-    Widening by aspect cannot fix that, because the missing part is all on one
-    side. Growing symmetrically to the plate's true 2.67 aspect still stops 9px
-    short of the last digit while spilling 40px onto the van. The text detector
-    already in the pipeline finds those trailing glyphs directly - 0.96 to 0.98
-    confidence on every frame measured - so the box is completed onto characters
-    that are actually there instead of onto an assumption about shape.
+    Widening by aspect cannot fix it, because the missing part is all on one side.
+    The plaque's true aspect there is 2.67; growing symmetrically to that stops
+    9px short of the last digit while spilling 40px onto the van, and reaching the
+    digit needs 3.5, which covers 41px of bodywork on the other side.
 
-    Only boxes that look clipped are examined, which keeps the cost off the ~72%
-    of detections that already cover the whole plaque.
+    So the box is grown onto text that is actually there. The search runs in
+    passes, each one cropping tight around the box as it currently stands, and
+    that is the whole trick: PP-OCR works at a fixed 736px input, so a crop wide
+    enough to *reach* a trailing character is too coarse to *see* it. Measured on
+    the same frame, a 237px crop scales the glyph to 53px and finds it at 0.96; a
+    473px crop scales it to 26px and misses it entirely. Widening the reach in one
+    step made coverage worse on five of six frames. Stepping instead keeps every
+    look at full resolution and walks along the plate one character group at a
+    time.
     """
     if detector is None or not cfg.get("complete_plate_box", True):
         return region, False
@@ -1095,44 +1102,59 @@ def complete_plate_box(detector, frame, region, cfg, frame_size):
     box_w, box_h = x2 - x1, y2 - y1
     if box_w < 8 or box_h < 4:
         return region, False
-    if box_w / box_h >= float(cfg.get("complete_below_aspect", 2.6)):
+    # A text row is a box around bare characters, so its height is the glyph
+    # height; a detector box includes the plaque around them. The same plate
+    # measures 2.67 one way and 4.65 the other, so the two need their own gates.
+    gate = float(cfg.get("complete_below_aspect_text", 4.5) if from_text
+                 else cfg.get("complete_below_aspect", 2.6))
+    if box_w / box_h >= gate:
         return region, False              # already plaque-shaped
 
-    reach = box_w * float(cfg.get("complete_reach", 1.0))
-    pad_y = box_h * 0.5
+    reach_scale = float(cfg.get("complete_reach", 1.0))
+    passes = int(cfg.get("complete_passes", 3))
     frame_h, frame_w = frame.shape[:2]
-    cx1, cy1 = int(max(0, x1 - reach)), int(max(0, y1 - pad_y))
-    cx2, cy2 = int(min(frame_w, x2 + reach)), int(min(frame_h, y2 + pad_y))
-    crop = frame[cy1:cy2, cx1:cx2]
-    if crop.size == 0:
-        return region, False
-
     min_conf = float(cfg.get("complete_min_confidence", 0.8))
     lo_ratio = float(cfg.get("complete_height_ratio_min", 0.35))
     hi_ratio = float(cfg.get("complete_height_ratio_max", 1.6))
-    # The band a glyph on this plate has to sit in. Without it the "RENAULT"
-    # badge below the plate and the model name beside it are both text on the
-    # same vehicle, and both would drag the box off the plate.
+    # The band a glyph on this plate has to sit in, fixed to where the plate was
+    # found. Without it the "RENAULT" badge below and the model name beside it
+    # are both text on the same vehicle, and both would drag the box off the
+    # plate; letting the band travel with the box would do the same thing slowly.
     band_lo, band_hi = y1 - box_h * 0.25, y2 + box_h * 0.25
+    limit = box_w * float(cfg.get("complete_max_growth", 2.2))
 
     grown = list(region)
-    for (a, b, c, d), confidence in text_boxes(detector, crop):
-        if confidence < min_conf:
-            continue
-        glyph = [a + cx1, b + cy1, c + cx1, d + cy1]
-        height = glyph[3] - glyph[1]
-        if height < 2 or not lo_ratio <= height / box_h <= hi_ratio:
-            continue
-        centre = (glyph[1] + glyph[3]) / 2.0
-        if not band_lo <= centre <= band_hi:
-            continue
-        grown = _union(grown, glyph)
+    for _ in range(max(1, passes)):
+        gx1, gy1, gx2, gy2 = grown
+        reach = (gx2 - gx1) * reach_scale
+        pad_y = box_h * 0.5
+        cx1, cy1 = int(max(0, gx1 - reach)), int(max(0, gy1 - pad_y))
+        cx2, cy2 = int(min(frame_w, gx2 + reach)), int(min(frame_h, gy2 + pad_y))
+        crop = frame[cy1:cy2, cx1:cx2]
+        if crop.size == 0:
+            break
 
-    # A cap, so that one stray box on a neighbouring vehicle cannot turn a plate
-    # into a banner across the frame
-    limit = box_w * float(cfg.get("complete_max_growth", 2.2))
-    if grown[2] - grown[0] > limit:
-        return region, False
+        widened = list(grown)
+        for (a, b, c, d), confidence in text_boxes(detector, crop):
+            if confidence < min_conf:
+                continue
+            glyph = [a + cx1, b + cy1, c + cx1, d + cy1]
+            height = glyph[3] - glyph[1]
+            if height < 2 or not lo_ratio <= height / box_h <= hi_ratio:
+                continue
+            centre = (glyph[1] + glyph[3]) / 2.0
+            if not band_lo <= centre <= band_hi:
+                continue
+            widened = _union(widened, glyph)
+
+        # A cap, so one stray box on a neighbouring vehicle cannot turn a plate
+        # into a banner across the frame
+        if widened[2] - widened[0] > limit:
+            break
+        if int(widened[2] - widened[0]) == int(grown[2] - grown[0]):
+            break                          # this pass found nothing new
+        grown = widened
+
     changed = int(grown[2] - grown[0]) != int(box_w)
     return (grown, changed) if changed else (region, False)
 
@@ -1260,9 +1282,14 @@ def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped):
             spotted = plate_text_on(text_detector, frame, box, cfg, (width, height))
             if spotted:
                 for region, confidence in spotted:
+                    region, done = complete_plate_box(text_detector, frame, region,
+                                                      cfg, (width, height),
+                                                      from_text=True)
                     record = _record("plate", timestamp, index, confidence,
                                      clamp(region, width, height))
                     record["from_text"] = True
+                    if done:
+                        record["completed"] = True
                     detections.append(record)
                 continue
             zone = presumed_plate_zone(box, (width, height), cfg)
