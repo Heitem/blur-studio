@@ -1438,9 +1438,18 @@ def patch_into(base, video_path, scan, events, cfg, spans, output_path):
             for segment in segments:
                 handle.write("file '" + segment.as_posix() + "'" + chr(10))
         print(f"   joining {len(segments)} segment(s) without re-encoding")
+        # Joining the parts builds a fresh container, so the chapters and file
+        # metadata have to be asked for by name or they are simply not there:
+        # a 2h35m render came out of the patcher with its three route chapters
+        # gone. They are taken from the render being patched, which is the file
+        # this one is meant to be indistinguishable from.
         run = subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-             "-i", str(listing), "-c", "copy", str(output_path)],
+             "-i", str(listing), "-i", str(base),
+             # video and audio only: dashcam files carry data tracks that
+             # mp4 refuses to rewrite, and the parts have none anyway
+             "-map", "0:v", "-map", "0:a?", "-c", "copy",
+             "-map_chapters", "1", "-map_metadata", "1", str(output_path)],
             capture_output=True, text=True)
         if run.returncode != 0:
             raise RuntimeError("concat failed: " + run.stderr[-800:])
@@ -2006,6 +2015,17 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
     cmd += [
         "-i", audio_source,
         "-map", "0:v:0", "-map", "1:a:0?",
+    ]
+    # Chapters and the file's own metadata live in the container, and the video
+    # here arrives down a pipe that carries neither. ffmpeg would take them from
+    # the audio input by default, but only by accident of it being the first
+    # input that has any - and a segment must not inherit whole-file chapter
+    # times, which would place marks outside the piece being written.
+    if frame_range is None:
+        cmd += ["-map_chapters", "1", "-map_metadata", "1"]
+    else:
+        cmd += ["-map_chapters", "-1"]
+    cmd += [
         "-c:v", codec, "-preset", str(export.get("preset", "p4")),
         "-cq", str(export.get("cq", 23)),
         "-pix_fmt", export.get("pixel_format", "p010le"),
