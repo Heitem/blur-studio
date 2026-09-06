@@ -6,6 +6,7 @@ is an ordinary blur report, so a file edited here still renders from the command
 line, and a report made on the command line still opens here.
 """
 
+import copy
 import json
 import subprocess
 import sys
@@ -86,16 +87,74 @@ class Video:
 class Regions:
     """The blur report, as something that can be drawn and edited."""
 
+    LIMIT = 100               # how many steps back it is worth being able to go
+    # How far apart two marks can be and still describe the same subject moving.
+    # Beyond this a straight line between them is not a path, it is a guess.
+    MAX_GAP_SECONDS = 5.0
+
     def __init__(self):
         self.report = {}
         self.events = []
         self.edited = []          # spans touched by hand, for patching
+        self.history = []         # (before, after, label), oldest first
+        self.future = []          # what undo took away, for redo
+
+    # -- undo ---------------------------------------------------------------
+    def _snapshot(self, mutating=()):
+        """The list as it stands, sharing every region the action will not touch.
+
+        Copying the whole list each time would be the obvious approach and the
+        wrong one: a scanned report holds ~1500 regions with a point per frame,
+        8MB of JSON, and duplicating all of it for every mark would cost far
+        more than the edit does. Only the regions an action rewrites in place
+        are copied; the others are the same objects in both snapshots.
+        """
+        return (list(self.events),
+                {index: copy.deepcopy(self.events[index]) for index in mutating})
+
+    def _restore(self, snapshot):
+        order, copies = snapshot
+        self.events[:] = order          # in place: the report holds this list
+        for index, event in copies.items():
+            self.events[index] = event
+
+    def _record(self, before, after, label):
+        self.history.append((before, after, label))
+        del self.history[:-self.LIMIT]
+        self.future.clear()
+
+    def can_undo(self):
+        return bool(self.history)
+
+    def can_redo(self):
+        return bool(self.future)
+
+    def undo(self):
+        if not self.history:
+            return None
+        step = self.history.pop()
+        self._restore(step[0])
+        self.future.append(step)
+        return step[2]
+
+    def redo(self):
+        if not self.future:
+            return None
+        step = self.future.pop()
+        self._restore(step[1])
+        self.history.append(step)
+        return step[2]
+
+    def forget_history(self):
+        self.history.clear()
+        self.future.clear()
 
     def load(self, path):
         with open(path) as handle:
             self.report = json.load(handle)
         self.events = self.report.get("events", [])
         self.edited = []
+        self.forget_history()
 
     def blank(self, video):
         self.report = {
@@ -113,6 +172,7 @@ class Regions:
         }
         self.events = self.report["events"]
         self.edited = []
+        self.forget_history()
 
     def at(self, timestamp):
         """Every region visible at this moment, as (event index, box)."""
@@ -127,11 +187,17 @@ class Regions:
                 shown.append((index, box))
         return shown
 
-    @staticmethod
-    def _box_at(event, timestamp):
+    @classmethod
+    def _box_at(cls, event, timestamp):
         points = event.get("points") or []
         if not points:
             return list(event.get("region") or [])
+        # Nothing is drawn in a hole. A region can span a gap far larger than
+        # anything it covers - two marks minutes apart, before that was stopped -
+        # and drawing a box straight through it would show a blur that the render
+        # will not produce.
+        if min(abs(point["t"] - timestamp) for point in points) > cls.MAX_GAP_SECONDS:
+            return None
         before = after = None
         for point in points:
             if point["t"] <= timestamp and (before is None or point["t"] > before["t"]):
@@ -150,22 +216,153 @@ class Regions:
         return list(chosen["region"])
 
     def add(self, event):
+        before = self._snapshot()
         self.events.append(event)
         self.events.sort(key=lambda item: item["start"])
         self._mark(event)
-        return self.events.index(event)
+        index = self.events.index(event)
+        self._record(before, self._snapshot(), "add region")
+        return index
 
-    def remove(self, index):
+    def merge_into(self, index, points, fps, max_gap_seconds=None):
+        """Fold more keyframes into an existing hand-made region.
+
+        Placing a box every second used to leave every second blurred and the
+        29 frames between it readable, because each box was its own one-frame
+        region. Boxes added to the same region are keyframes now: the frames
+        between two of them are filled in by moving the box along a straight
+        line, which is what somebody marking a plate every second means.
+        """
+        before = self._snapshot([index])
+        if max_gap_seconds is None:
+            max_gap_seconds = self.MAX_GAP_SECONDS
+        event = self.events[index]
+        merged = {int(point["frame"]): point
+                  for point in (event.get("points") or [])}
+        for point in points:
+            merged[int(point["frame"])] = point
+        ordered = [merged[frame] for frame in sorted(merged)]
+
+        filled = []
+        limit = int(max_gap_seconds * fps)
+        for point, following in zip(ordered, ordered[1:]):
+            filled.append(point)
+            gap = int(following["frame"]) - int(point["frame"])
+            # A long gap is two separate appearances, not one movement across
+            if gap < 2 or gap > limit:
+                continue
+            for step in range(1, gap):
+                k = step / gap
+                frame = int(point["frame"]) + step
+                filled.append({
+                    "t": round(frame / fps, 3), "frame": frame,
+                    "region": [a + (b - a) * k for a, b in
+                               zip(point["region"], following["region"])],
+                    "filled": True,
+                })
+        filled.append(ordered[-1])
+
+        event["points"] = filled
+        event["count"] = len(filled)
+        event["start"] = round(filled[0]["t"], 3)
+        event["end"] = round(filled[-1]["t"], 3)
+        event["blur_until"] = event["end"]
+        event["duration"] = round(event["end"] - event["start"], 3)
+        region = list(filled[0]["region"])
+        for point in filled[1:]:
+            region = [min(region[0], point["region"][0]),
+                      min(region[1], point["region"][1]),
+                      max(region[2], point["region"][2]),
+                      max(region[3], point["region"][3])]
+        event["region"] = region
+        self.events.sort(key=lambda item: item["start"])
+        self._mark(event)
+        moved = self.events.index(event)
+        self._record(before, self._snapshot([moved]), "carry region on")
+        return moved
+
+    def keyframes(self, index):
+        """How many of these the person placed, as opposed to tracked or filled."""
+        return sum(1 for point in (self.events[index].get("points") or [])
+                   if point.get("mark"))
+
+    def remove(self, index, label="delete region"):
         if 0 <= index < len(self.events):
+            before = self._snapshot()
             self._mark(self.events[index])
             del self.events[index]
+            self._record(before, self._snapshot(), label)
 
-    def replace_box(self, index, box):
+    def remove_many(self, indices):
+        """Delete several regions as one step, so one undo brings them all back."""
+        indices = sorted({i for i in indices if 0 <= i < len(self.events)},
+                         reverse=True)
+        if not indices:
+            return 0
+        before = self._snapshot()
+        for index in indices:
+            self._mark(self.events[index])
+            del self.events[index]
+        count = len(indices)
+        self._record(before, self._snapshot(),
+                     f"delete {count} region{'s' if count != 1 else ''}")
+        return count
+
+    def correct_at(self, index, frame, box, fps):
+        """Fix where the box sits on one frame, and rebuild the frames around it.
+
+        Correcting a frame used to write the new box onto *every* frame of the
+        region, which turned a region that followed the plate into one static
+        box sitting where the plate used to be - so the one action for fixing a
+        drifting track was the action that destroyed it.
+
+        A correction is a mark, like any other. Only the stretch between the
+        marks either side of it is rebuilt, by running a straight line through
+        them; tracked frames beyond those marks are left alone, because they
+        were following the subject and nobody said otherwise.
+        """
+        before = self._snapshot([index])
         event = self.events[index]
-        event["region"] = [float(v) for v in box]
-        for point in event.get("points") or []:
-            point["region"] = [float(v) for v in box]
+        frame = int(frame)
+        box = [float(v) for v in box]
+
+        points = {int(point["frame"]): point
+                  for point in (event.get("points") or [])}
+        points[frame] = {"t": round(frame / fps, 3), "frame": frame,
+                         "region": box, "mark": True}
+        order = sorted(points)
+
+        earlier = [f for f in order if f < frame and points[f].get("mark")]
+        later = [f for f in order if f > frame and points[f].get("mark")]
+        low = earlier[-1] if earlier else (order[0] if order[0] < frame else frame)
+        high = later[0] if later else (order[-1] if order[-1] > frame else frame)
+
+        for start, end in ((low, frame), (frame, high)):
+            if end - start < 2:
+                continue
+            first, last = points[start]["region"], points[end]["region"]
+            for step in range(1, end - start):
+                k = step / (end - start)
+                at = start + step
+                points[at] = {"t": round(at / fps, 3), "frame": at, "filled": True,
+                              "region": [a + (b - a) * k
+                                         for a, b in zip(first, last)]}
+
+        event["points"] = [points[f] for f in sorted(points)]
+        event["count"] = len(event["points"])
+        region = list(event["points"][0]["region"])
+        for point in event["points"][1:]:
+            region = [min(region[0], point["region"][0]),
+                      min(region[1], point["region"][1]),
+                      max(region[2], point["region"][2]),
+                      max(region[3], point["region"][3])]
+        event["region"] = region
+        event["start"] = round(event["points"][0]["t"], 3)
+        event["end"] = round(event["points"][-1]["t"], 3)
+        event["blur_until"] = event["end"]
+        event["duration"] = round(event["end"] - event["start"], 3)
         self._mark(event)
+        self._record(before, self._snapshot([index]), "correct region on one frame")
 
     def _mark(self, event):
         self.edited.append((event.get("start", 0.0),
@@ -218,6 +415,11 @@ class Canvas(QWidget):
         self.selected = -1              # the one with handles, that drags
         self.marked = set()             # everything selected, including that one
         self.adding = False
+        # What the renderer will actually paint is the box plus a margin, and a
+        # box that looks right here but blurs wider there is exactly the kind of
+        # surprise this window exists to remove
+        self.auto_margin = 0.05
+        self.manual_margin = 0.0
         self._scale = 1.0
         self._origin = QPointF(0, 0)
         self._drag = None
@@ -280,6 +482,14 @@ class Canvas(QWidget):
                       else KIND_COLOUR.get(kind, QColor(255, 255, 255)))
             chosen = index == self.selected
             picked = chosen or index in self.marked
+            pad = self.manual_margin if source == "manual" else self.auto_margin
+            if pad > 0:
+                x1, y1, x2, y2 = box
+                dx, dy = (x2 - x1) * pad, (y2 - y1) * pad
+                faint = QColor(colour)
+                faint.setAlpha(110)
+                painter.setPen(QPen(faint, 1, Qt.DotLine))
+                painter.drawRect(self.to_view([x1 - dx, y1 - dy, x2 + dx, y2 + dy]))
             painter.setPen(QPen(colour, 3 if picked else 2,
                                 Qt.SolidLine if picked else Qt.DashLine))
             rect = self.to_view(box)
@@ -413,7 +623,7 @@ class Snap(QThread):
 
     detectors = None
 
-    def __init__(self, video_path, frame_index, point, kind, cfg, hold):
+    def __init__(self, video_path, frame_index, point, kind, cfg, hold, box=None):
         super().__init__()
         self.video_path = video_path
         self.frame_index = int(frame_index)
@@ -421,12 +631,10 @@ class Snap(QThread):
         self.kind = kind
         self.cfg = cfg
         self.hold = float(hold)
+        self.box = box          # given when the box was drawn, not clicked
 
     def run(self):
         try:
-            if Snap.detectors is None:
-                self.note.emit("Loading detectors (first time only)...")
-                Snap.detectors = bp.load_detectors(self.cfg)
             capture = cv2.VideoCapture(self.video_path)
             fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
             total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -436,7 +644,13 @@ class Snap(QThread):
                 self.failed.emit("Could not read that frame")
                 return
             height, width = frame.shape[:2]
-            box = self._find(frame, width, height)
+            if self.box is not None:
+                box = bp.clamp(list(self.box), width, height)
+            else:
+                if Snap.detectors is None:
+                    self.note.emit("Loading detectors (first time only)...")
+                    Snap.detectors = bp.load_detectors(self.cfg)
+                box = self._find(frame, width, height)
             self.note.emit("Following it through the shot...")
             points = self._track(capture, frame, box, fps, total, width, height)
             capture.release()
@@ -545,19 +759,27 @@ class Snap(QThread):
             greys[index] = cv2.cvtColor(other, cv2.COLOR_BGR2GRAY)
         greys[self.frame_index] = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        points = [{"t": round(self.frame_index / fps, 3),
+        points = [{"t": round(self.frame_index / fps, 3), "mark": True,
                    "frame": self.frame_index, "region": [float(v) for v in box]}]
+        flow_only = self.cfg.get("tracker") == "flow"
         for direction in (1, -1):
             region = list(box)
             index = self.frame_index
+            follower = (None if flow_only else
+                        bp.RegionFollower(greys[index], region, self.cfg))
             while True:
                 nxt = index + direction
                 if nxt not in greys or index not in greys:
                     break
-                moved = bp.track_region(greys[index], greys[nxt], region)
+                if follower is None:
+                    moved = bp.track_region(greys[index], greys[nxt], region)
+                else:
+                    moved = follower.step(greys[nxt])
                 if moved is None:
                     break
                 region = bp.clamp(moved, width, height)
+                if follower is not None:
+                    follower.region = list(region)
                 points.append({"t": round(nxt / fps, 3), "frame": nxt,
                                "region": [float(v) for v in region]})
                 index = nxt
@@ -580,6 +802,8 @@ class Studio(QMainWindow):
         self.pending_report = None
 
         self.canvas = Canvas()
+        self.canvas.auto_margin = float(self.cfg.get("region_margin", 0.05))
+        self.canvas.manual_margin = float(self.cfg.get("manual_region_margin", 0.0))
         self.canvas.snapRequested.connect(self.snap_at)
         self.canvas.boxDrawn.connect(self.box_drawn)
         self.canvas.picked.connect(self.pick)
@@ -621,6 +845,13 @@ class Studio(QMainWindow):
         self.hold.setSingleStep(0.5)
         self.hold.setSuffix(" s each way")
 
+        self.undo_button = QPushButton("Undo")
+        self.undo_button.setToolTip("Undo the last change  (Ctrl+Z)")
+        self.undo_button.clicked.connect(self.undo)
+        self.redo_button = QPushButton("Redo")
+        self.redo_button.setToolTip("Redo what was undone  (Ctrl+Y)")
+        self.redo_button.clicked.connect(self.redo)
+
         self.events_list = QListWidget()
         self.events_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.events_list.currentRowChanged.connect(self.list_picked)
@@ -638,6 +869,7 @@ class Studio(QMainWindow):
 
         self._build_layout()
         self._build_actions()
+        self._update_history_buttons()
         self.statusBar().showMessage("Open a video to begin")
 
     def _transport_button(self, text, tip, slot):
@@ -648,12 +880,19 @@ class Studio(QMainWindow):
         return button
 
     def _build_layout(self):
-        transport = QHBoxLayout()
+        # The scrub bar sits directly under the picture, where it lines up with
+        # what it is scrubbing; the buttons get their own row beneath it
+        seekbar = QHBoxLayout()
+        seekbar.addWidget(self.slider, 1)
+        seekbar.addWidget(self.clock)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
         for widget in (self.back_5s, self.back_1s, self.back_frame,
                        self.play_button, self.next_frame_button,
-                       self.forward_1s, self.forward_5s,
-                       self.slider, self.clock):
-            transport.addWidget(widget)
+                       self.forward_1s, self.forward_5s):
+            buttons.addWidget(widget)
+        buttons.addStretch(1)
 
         tools = QHBoxLayout()
         tools.addWidget(QLabel("Mode:"))
@@ -662,11 +901,15 @@ class Studio(QMainWindow):
         tools.addWidget(self.kind)
         tools.addWidget(QLabel("Follow for:"))
         tools.addWidget(self.hold)
+        tools.addSpacing(18)
+        tools.addWidget(self.undo_button)
+        tools.addWidget(self.redo_button)
         tools.addStretch(1)
 
         left = QVBoxLayout()
         left.addWidget(self.canvas, 1)
-        left.addLayout(transport)
+        left.addLayout(seekbar)
+        left.addLayout(buttons)
         left.addLayout(tools)
         left.addWidget(self.progress)
         left.addWidget(self.log)
@@ -696,6 +939,14 @@ class Studio(QMainWindow):
         self._action(files, "Save report", "Ctrl+S", self.save_report)
         self._action(files, "Save report as...", "Ctrl+Shift+S",
                      lambda: self.save_report(ask=True))
+
+        edit = bar.addMenu("&Edit")
+        self.undo_action = self._action(edit, "Undo", "Ctrl+Z", self.undo)
+        self.redo_action = self._action(edit, "Redo", "Ctrl+Y", self.redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
+        edit.addSeparator()
+        self._action(edit, "Select all regions", None, self.select_all)
+        self._action(edit, "Delete selected", None, self.delete_selected)
 
         find = bar.addMenu("&Detect")
         self._action(find, "Analyse whole video", None, self.analyse_all)
@@ -864,14 +1115,22 @@ class Studio(QMainWindow):
         self.update_clock()
 
     # -- editing ------------------------------------------------------------
-    def snap_at(self, x, y):
-        if not self.video or self.snapper:
+    def snap_at(self, x, y, box=None):
+        if not self.video:
+            return
+        if self.snapper:
+            # Dropping the mark silently would be the worst of the options: the
+            # box vanishes and nothing says why
+            self.note("Still following the last mark - give it a moment and "
+                      "place this one again")
             return
         self.timer.stop()
         self.play_button.setText("Play")
-        self.note("Looking for a plate where you clicked...")
+        self.note("Following the box through the shot..." if box is not None
+                  else "Looking for a plate where you clicked...")
         self.snapper = Snap(self.video.path, self.video.index, (x, y),
-                            self.kind.currentText(), self.cfg, self.hold.value())
+                            self.kind.currentText(), self.cfg, self.hold.value(),
+                            box=box)
         self.snapper.note.connect(self.note)
         self.snapper.ready.connect(self.snapped)
         self.snapper.failed.connect(self.snap_failed)
@@ -883,30 +1142,60 @@ class Studio(QMainWindow):
 
     def snapped(self, event):
         self.snapper = None
-        self.selected = self.regions.add(event)
+        into = self._extendable()
+        if into is None:
+            self.selected = self.regions.add(event)
+            self.note(f"Added a {event['kind']} blur over {event['duration']:.1f}s "
+                      f"({event['count']} frames) - mark it again further on to "
+                      f"carry it, Del to remove")
+        else:
+            self.selected = self.regions.merge_into(into, event["points"],
+                                                    self.video.fps)
+            grown = self.regions.events[self.selected]
+            self.note(f"Carried the region on to {timecode(grown['end'])} - "
+                      f"{self.regions.keyframes(self.selected)} marks, "
+                      f"{grown['count']} frames covered")
         self.selection = [self.selected]
         self.refresh_list()
         self.redraw()
-        self.note(f"Added a {event['kind']} blur over {event['duration']:.1f}s "
-                  f"({event['count']} frames) - drag to adjust, Del to remove")
+
+    def _extendable(self):
+        """The hand-made region a new mark should join, if there is one.
+
+        Adding to the *selected* region is the rule, because it is the one thing
+        that is unambiguous: two plates can be on screen together, and guessing
+        which one a new box belongs to would get it wrong exactly when it
+        matters. Click empty space to deselect and the next box starts afresh.
+
+        The mark also has to be near that region in time. Selection alone used to
+        be enough, so a mark at 1:27 and one at 7:10 joined into a single region
+        claiming to run 339 seconds - one plate, two vehicles, five minutes of
+        nothing in between. A gap too large to fill in is too large to join
+        across, so the limit here is the one `merge_into` fills up to.
+        """
+        if self.selected < 0 or self.selected >= len(self.regions.events):
+            return None
+        event = self.regions.events[self.selected]
+        if event.get("source") != "manual" or event["kind"] != self.kind.currentText():
+            return None
+        moment = self.video.index / self.video.fps
+        reach = Regions.MAX_GAP_SECONDS
+        if not (event["start"] - reach <= moment <=
+                event.get("blur_until", event["end"]) + reach):
+            return None
+        return self.selected
 
     def box_drawn(self, rect):
+        """A drawn box is followed through the shot, exactly like a clicked one.
+
+        It used to cover the single frame it was drawn on, which at 30fps is
+        invisible: four boxes placed a second apart blurred 4 frames out of 121
+        and left the plate readable for the other 117.
+        """
         if not self.video:
             return
-        moment = self.video.index / self.video.fps
-        box = [rect.left(), rect.top(), rect.right(), rect.bottom()]
-        event = {"kind": self.kind.currentText(), "start": round(moment, 3),
-                 "end": round(moment, 3), "region": box, "count": 1,
-                 "max_score": 1.0, "source": "manual",
-                 "points": [{"t": round(moment, 3), "frame": self.video.index,
-                             "region": box}],
-                 "blur_until": round(moment, 3), "duration": 0.0}
-        self.selected = self.regions.add(event)
-        self.selection = [self.selected]
-        self.refresh_list()
-        self.redraw()
-        self.note("Added a box on this frame only - click instead of dragging to "
-                  "follow it through the shot")
+        self.snap_at(rect.center().x(), rect.center().y(),
+                     box=[rect.left(), rect.top(), rect.right(), rect.bottom()])
 
     def pick(self, index, additive=False):
         if additive and index >= 0:
@@ -944,7 +1233,42 @@ class Studio(QMainWindow):
         self._update_delete_button()
         self.redraw()
 
+    def undo(self):
+        self._step_history(self.regions.undo, "Undid")
+
+    def redo(self):
+        self._step_history(self.regions.redo, "Redid")
+
+    def _step_history(self, action, word):
+        # Whatever was selected may be gone, or may be a different region at the
+        # same position, so selection is worked out again from what changed
+        before = {id(event) for event in self.regions.events}
+        label = action()
+        if label is None:
+            self.note("Nothing to undo" if word == "Undid" else "Nothing to redo")
+            return
+        # Land on whatever the step brought back. Undoing a delete selects the
+        # regions it restored, and redoing a mark selects that mark, so carrying
+        # on marking after an undo continues the same region instead of quietly
+        # starting a new one.
+        self.selection = [index for index, event in enumerate(self.regions.events)
+                          if id(event) not in before]
+        self.selected = self.selection[-1] if self.selection else -1
+        self.refresh_list()
+        self.redraw()
+        self.note(f"{word}: {label}")
+
+    def _update_history_buttons(self):
+        undo, redo = self.regions.can_undo(), self.regions.can_redo()
+        self.undo_button.setEnabled(undo)
+        self.redo_button.setEnabled(redo)
+        # The menu is built after the widgets, so this can run before it exists
+        if hasattr(self, "undo_action"):
+            self.undo_action.setEnabled(undo)
+            self.redo_action.setEnabled(redo)
+
     def _update_delete_button(self):
+        self._update_history_buttons()
         count = len(self.selection)
         self.delete_button.setText(
             "Delete selected  (Del)" if count <= 1
@@ -966,18 +1290,19 @@ class Studio(QMainWindow):
             int(self.regions.events[row]["start"] * self.video.fps))
 
     def box_moved(self, index, rect):
-        self.regions.replace_box(index, [rect.left(), rect.top(),
-                                         rect.right(), rect.bottom()])
+        self.regions.correct_at(index, self.video.index,
+                                [rect.left(), rect.top(),
+                                 rect.right(), rect.bottom()],
+                                self.video.fps)
         self.refresh_list()
         self.redraw()
+        self.note(f"Corrected this region at {timecode(self.video.index / self.video.fps)} "
+                  f"- the frames back to the previous mark follow the correction")
 
     def delete_selected(self):
         if not self.selection:
             return
-        count = len(self.selection)
-        # Highest index first, so removing one does not renumber the next
-        for index in sorted(self.selection, reverse=True):
-            self.regions.remove(index)
+        count = self.regions.remove_many(self.selection)
         self.selection, self.selected = [], -1
         self.refresh_list()
         self.redraw()
@@ -988,9 +1313,14 @@ class Studio(QMainWindow):
         self.events_list.clear()
         for event in self.regions.events:
             mark = "hand" if event.get("source") == "manual" else "auto"
+            marks = ""
+            if event.get("source") == "manual":
+                count = sum(1 for point in (event.get("points") or [])
+                             if point.get("mark"))
+                marks = f"  {count} mark{'s' if count != 1 else ''}"
             item = QListWidgetItem(
                 f"{timecode(event['start'])}   {event['kind']:<5} {mark}   "
-                f"{event.get('duration', 0):.1f}s")
+                f"{event.get('duration', 0):.1f}s{marks}")
             if event.get("source") == "manual":
                 item.setForeground(MANUAL_COLOUR)
             self.events_list.addItem(item)
