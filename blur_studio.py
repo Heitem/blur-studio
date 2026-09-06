@@ -1037,9 +1037,33 @@ class Studio(QMainWindow):
             if not chosen:
                 return
             path = Path(chosen)
+        # Saving a handful of hand-placed marks over a full scan destroys hours
+        # of detection, and it happened: a report holding 1537 regions was
+        # replaced by one holding 4, silently
+        if not self._may_overwrite(path):
+            return
         self.regions.save(path)
         self.report_path = path
         self.note(f"Saved {len(self.regions.events)} regions to {path.name}")
+
+    def _may_overwrite(self, path):
+        """Refuse to quietly replace a bigger report with a smaller one."""
+        if not Path(path).exists():
+            return True
+        try:
+            with open(path) as handle:
+                existing = len(json.load(handle).get("events", []))
+        except Exception:
+            return True
+        if existing <= len(self.regions.events):
+            return True
+        answer = QMessageBox.warning(
+            self, "Blur Studio",
+            f"{Path(path).name} already holds {existing} regions, and this would "
+            f"replace it with {len(self.regions.events)}.\n\n"
+            f"Overwrite it?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer == QMessageBox.Yes
 
     # -- playback -----------------------------------------------------------
     def show_index(self, index):
