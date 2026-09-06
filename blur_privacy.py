@@ -1418,14 +1418,20 @@ def patch_into(base, video_path, scan, events, cfg, spans, output_path):
         segments = sorted(work.glob("seg_*.mp4"))
         bounds, cursor = [], 0.0
         for segment in segments:
-            length = _duration_of(segment)
+            length = _video_duration_of(segment)
             bounds.append((cursor, cursor + length))
             cursor += length
 
         for index, (segment, (seg_start, seg_end)) in enumerate(zip(segments, bounds)):
-            inside = any(first - 1e-3 <= seg_start and seg_end <= last + 1e-3
-                         for first, last in patches)
-            if not inside:
+            # Overlap, not containment. The spans were snapped to keyframes and
+            # the file was split at those same keyframes, so a segment that
+            # touches a span is the segment that span asked for - where asking
+            # for containment meant a few milliseconds of slack decided it, and
+            # when it decided wrong the patch copied the base through and said
+            # nothing: right frame count, right duration, no blur.
+            touched = any(seg_start < last - 1e-3 and seg_end > first + 1e-3
+                          for first, last in patches)
+            if not touched:
                 continue
             rebuilt = work / f"new_{index:04d}.mp4"
             _render_range(video_path, scan, events, cfg, seg_start, seg_end,
@@ -1464,6 +1470,34 @@ def patch_into(base, video_path, scan, events, cfg, spans, output_path):
             work.rmdir()
         except OSError:
             pass
+
+
+def _video_duration_of(path):
+    """How long the *picture* lasts, which is what a patch span is measured in.
+
+    A container is as long as its longest stream, and an audio frame does not end
+    where a video frame does - a segment whose video ran 8.333333s reported
+    8.354666s because one AAC frame hung off the end. Placing segments on the
+    timeline with that number put them 21ms out.
+    """
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=duration,nb_frames,r_frame_rate", "-of", "default=nw=1",
+         str(path)], capture_output=True, text=True).stdout
+    values = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+    frames, rate = values.get("nb_frames"), values.get("r_frame_rate", "")
+    if frames and frames != "N/A" and "/" in rate:
+        top, _, bottom = rate.partition("/")
+        try:
+            fps = float(top) / float(bottom)
+            if fps > 0:
+                return int(frames) / fps
+        except (ValueError, ZeroDivisionError):
+            pass
+    try:
+        return float(values.get("duration", ""))
+    except ValueError:
+        return _duration_of(path)
 
 
 def _duration_of(path):
@@ -2098,6 +2132,23 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
     first_frame, last_frame = (frame_range or (0, None))
     if first_frame:
         capture.set(cv2.CAP_PROP_POS_FRAMES, int(first_frame))
+
+    # Decoding to yuv420p and blurring the planes keeps the colour untouched from
+    # end to end. Going through BGR, as this used to, costs 2.1dB before the
+    # encoder has seen anything - measured on six seconds of this footage, 40.0dB
+    # encoded straight from yuv against 37.9dB through the same encoder via
+    # bgr24 - because every frame is upsampled to 4:4:4, rounded into 8-bit RGB
+    # and downsampled again. Nothing in here needs RGB: detection ran in its own
+    # pass, blurring is per-plane, and the tracker wants grey, which is the Y
+    # plane already.
+    decode = ["ffmpeg", "-v", "error"]
+    if first_frame:
+        decode += ["-ss", f"{int(first_frame) / fps:.6f}"]
+    decode += ["-i", str(video_path), "-f", "rawvideo", "-pix_fmt", "yuv420p",
+               "-an", "-"]
+    reader = subprocess.Popen(decode, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,
+                              bufsize=width * height * 3)
 
     audio_source = str(audio_from or video_path)
     cmd = ["ffmpeg", "-y", "-v", "error",
