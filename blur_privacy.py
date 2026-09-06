@@ -1319,7 +1319,16 @@ def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped,
                 continue
             # Real text beats a guessed band: it is an actual box on actual
             # characters. The zone is the fallback to the fallback.
-            spotted = plate_text_on(text_detector, frame, box, cfg, (width, height))
+            #
+            # Reading the band in tiles is what finds a clipped plate, and it is
+            # also the most expensive thing in the scan - 137ms per vehicle
+            # against 59ms for the context model - on roughly half the frames of
+            # a drive. Running it every few frames and letting the gaps bridge
+            # costs coverage only if the bridging cannot reach, which is what
+            # `text_interval` is measured against.
+            step = max(1, int(cfg.get("text_interval", 1)))
+            spotted = (plate_text_on(text_detector, frame, box, cfg, (width, height))
+                       if index % step == 0 else [])
             if spotted:
                 for region, confidence in spotted:
                     region, done = complete_plate_box(text_detector, frame, region,
