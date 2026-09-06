@@ -2169,9 +2169,17 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
         cmd += ["-map_chapters", "1", "-map_metadata", "1"]
     else:
         cmd += ["-map_chapters", "-1"]
+    cmd += ["-c:v", codec, "-preset", str(export.get("preset", "p4"))]
+    # Without -rc, nvenc ignores -cq entirely: cq 18 and cq 23 came out 0.1%
+    # apart, so the quality in the config was decorative. constqp with -qp is
+    # the setting that answers.
+    rate = str(export.get("rc", "constqp"))
+    cmd += ["-rc", rate]
+    if rate == "constqp":
+        cmd += ["-qp", str(export.get("qp", export.get("cq", 20)))]
+    else:
+        cmd += ["-cq", str(export.get("cq", 23)), "-b:v", "0"]
     cmd += [
-        "-c:v", codec, "-preset", str(export.get("preset", "p4")),
-        "-cq", str(export.get("cq", 23)),
         "-pix_fmt", export.get("pixel_format", "p010le"),
         "-c:a", "copy", "-shortest", str(output_path),
     ]
