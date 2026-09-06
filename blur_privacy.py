@@ -2081,6 +2081,40 @@ def apply_exclusions(events, scan, excluded):
     return kept, dropped
 
 
+def blur_planes(planes, region, cfg, size):
+    """Blur one region across the three planes of a yuv420p frame.
+
+    Chroma is stored at half resolution in each direction, so the same box
+    covers half as many samples there; dividing the coordinates is all it takes.
+    """
+    width, height = size
+    y_plane, u_plane, v_plane = planes
+    x1, y1, x2, y2 = (int(v) for v in region)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(width, x2), min(height, y2)
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return
+    pixelate = cfg.get("pixelate", True)
+    blocks = max(2, int(cfg.get("pixel_blocks", 8)))
+    kernel = max(3, int(cfg.get("blur_kernel", 51)) | 1)
+    for plane, step in ((y_plane, 1), (u_plane, 2), (v_plane, 2)):
+        px1, py1 = x1 // step, y1 // step
+        px2, py2 = max(px1 + 1, x2 // step), max(py1 + 1, y2 // step)
+        patch = plane[py1:py2, px1:px2]
+        if patch.size == 0:
+            continue
+        if pixelate:
+            small = cv2.resize(patch, (min(blocks, patch.shape[1]),
+                                       min(blocks, patch.shape[0])),
+                               interpolation=cv2.INTER_AREA)
+            plane[py1:py2, px1:px2] = cv2.resize(
+                small, (patch.shape[1], patch.shape[0]),
+                interpolation=cv2.INTER_NEAREST)
+        else:
+            size_k = max(3, (kernel // step) | 1)
+            plane[py1:py2, px1:px2] = cv2.GaussianBlur(patch, (size_k, size_k), 0)
+
+
 def blur_region(frame, region, cfg):
     x1, y1, x2, y2 = region
     if x2 <= x1 or y2 <= y1:
@@ -2125,13 +2159,11 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
     export = cfg.get("_export", {})
     codec = export.get("video_codec", "hevc_nvenc")
 
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        raise RuntimeError("Cannot open " + str(video_path))
+    if width % 2 or height % 2:
+        raise RuntimeError(f"{width}x{height} has an odd dimension; yuv420p needs "
+                           "both even")
 
     first_frame, last_frame = (frame_range or (0, None))
-    if first_frame:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, int(first_frame))
 
     # Decoding to yuv420p and blurring the planes keeps the colour untouched from
     # end to end. Going through BGR, as this used to, costs 2.1dB before the
@@ -2152,7 +2184,7 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
 
     audio_source = str(audio_from or video_path)
     cmd = ["ffmpeg", "-y", "-v", "error",
-           "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}",
+           "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}",
            "-r", str(fps), "-i", "-"]
     if audio_offset:
         cmd += ["-ss", f"{audio_offset:.3f}"]
@@ -2234,14 +2266,24 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
     prev_gray = None
     start = time.time()
 
+    frame_bytes = width * height * 3 // 2
+    luma = width * height
+    chroma = luma // 4
+
     try:
         while True:
             if last_frame is not None and frame_index >= last_frame:
                 break
-            ok, frame = capture.read()
-            if not ok:
+            raw = reader.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
                 break
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            # One writable buffer, three views onto it: no copying between the
+            # planes and the frame that goes back out
+            buffer = np.frombuffer(raw, np.uint8).copy()
+            y_plane = buffer[:luma].reshape(height, width)
+            u_plane = buffer[luma:luma + chroma].reshape(height // 2, width // 2)
+            v_plane = buffer[luma + chroma:].reshape(height // 2, width // 2)
+            gray = y_plane
 
             # Carry existing regions forward onto this frame
             if prev_gray is not None and active:
@@ -2281,18 +2323,25 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
             for item in active:
                 pad = hand_margin if item.get("manual") else margin
                 region = clamp(expand(item["region"], pad), width, height)
-                blur_region(frame, region, cfg)
+                blur_planes((y_plane, u_plane, v_plane), region, cfg,
+                            (width, height))
             if active:
                 blurred_frames += 1
 
-            prev_gray = gray
-            process.stdin.write(frame.tobytes())
+            # The tracker compares this frame with the next, so the Y plane has
+            # to survive the blur that was just painted into it
+            prev_gray = y_plane.copy() if active else y_plane
+            process.stdin.write(buffer.tobytes())
             frame_index += 1
             if frame_index % 500 == 0 and scan["frame_count"]:
                 print(f"   {frame_index}/{scan['frame_count']} frames "
                       f"({frame_index/scan['frame_count']:.0%})")
     finally:
-        capture.release()
+        try:
+            reader.stdout.close()
+        except Exception:
+            pass
+        reader.wait()
         try:
             process.stdin.close()
         except Exception:
