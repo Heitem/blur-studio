@@ -1772,12 +1772,17 @@ def group_events(scan, cfg):
             match["points"].append(point)
             match["region"] = _union(match["region"], det["region"])
             match["max_score"] = max(match["max_score"], det["score"])
+            if det.get("manual"):
+                match["source"] = "manual"
         else:
-            tracks.append({
+            track = {
                 "kind": det["kind"], "start": det["timestamp"], "end": det["timestamp"],
                 "region": list(det["region"]), "count": 1, "max_score": det["score"],
                 "points": [point],
-            })
+            }
+            if det.get("manual"):
+                track["source"] = "manual"
+            tracks.append(track)
     for track in tracks:
         track["blur_until"] = round(track["end"] + hold, 3)
         track["duration"] = round(track["blur_until"] - track["start"], 3)
@@ -1895,7 +1900,8 @@ def scan_from_report(path):
             detections.append({"kind": event["kind"], "timestamp": point["t"],
                                "frame": point.get("frame"),
                                "score": event.get("max_score", 1.0),
-                               "region": point["region"]})
+                               "region": point["region"],
+                               "manual": event.get("source") == "manual"})
     scan = dict(meta)
     scan["detections"] = detections
     scan["skipped"] = report.get("skipped", [])
@@ -2046,6 +2052,11 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
     # Padding around each box, as a fraction of its size on every side. Covers
     # detection jitter without spilling far onto the car around the plate.
     margin = float(cfg.get("region_margin", 0.05))
+    # A box drawn by hand has no jitter to cover - somebody looked at the plate
+    # and said where it was - so padding it only makes the blur bigger than what
+    # they asked for. On a 120x44 box the 5% margin painted 132x49, 1.23x the
+    # area, which is visible and was never wanted.
+    hand_margin = float(cfg.get("manual_region_margin", 0.0))
     # Only bridge the gap to the next detection. Tracking for longer lets a
     # region drift off its subject onto whatever texture the flow latches on to,
     # which is how outlines end up floating in trees and on the road.
@@ -2117,11 +2128,13 @@ def render(video_path, output_path, scan, events, cfg, frame_range=None,
                                   and _overlaps(expand(item["region"], 0.5), fresh))]
                 active.append({"kind": det["kind"], "region": list(det["region"]),
                                "seeded": frame_index,
+                               "manual": bool(det.get("manual")),
                                "expires": _expiry(frame_index, analysed, fps,
                                                   max_track_seconds)})
 
             for item in active:
-                region = clamp(expand(item["region"], margin), width, height)
+                pad = hand_margin if item.get("manual") else margin
+                region = clamp(expand(item["region"], pad), width, height)
                 blur_region(frame, region, cfg)
             if active:
                 blurred_frames += 1
