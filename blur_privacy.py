@@ -821,6 +821,9 @@ def recheck_spans(video_path, cfg, spans, scan=None):
     print(f"🔁 Rechecking {len(wanted)} frame(s) in {pretty}")
 
     detections, skipped = [], []
+    # Carried person/vehicle boxes. A recheck jumps between spans, and the frame
+    # number decides whether they are still fresh, so a jump discards them.
+    carried = {}
     ordered = sorted(wanted)
     last_wanted = ordered[-1]
     # Seek to each span rather than decoding up to it. On a two-hour file a span
@@ -845,7 +848,7 @@ def recheck_spans(video_path, cfg, spans, scan=None):
         if not ok:
             break
         analyse_frame(frame, index, fps, tuned, detectors, (width, height),
-                      detections, skipped)
+                      detections, skipped, context=carried)
         index += 1
     capture.release()
 
@@ -1210,17 +1213,54 @@ def presumed_plate_zone(box, frame_size, cfg):
     return [centre - zone_w / 2, top, centre + zone_w / 2, bottom]
 
 
-def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped):
+def _drifted(boxes, steps, cfg, size):
+    """Last frame's boxes, grown to allow for however far things have moved.
+
+    Apparent motion scales with how close a thing is, and so does its box, so a
+    fraction of the box is a fair allowance for one frame of movement: a car
+    filling the frame can cross 230px in a frame, one near the horizon a couple.
+    """
+    if not boxes:
+        return boxes
+    grow = float(cfg.get("context_drift", 0.12)) * max(1, steps)
+    width, height = size
+    out = []
+    for entry in boxes:
+        box = entry[0] if isinstance(entry, tuple) else entry
+        box = clamp(expand([float(v) for v in box], grow), width, height)
+        out.append((box,) + tuple(entry[1:]) if isinstance(entry, tuple) else box)
+    return out
+
+
+def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped,
+                  context=None):
     """Run the detectors on one frame, sorting every box into kept or skipped.
 
     Shared by the main scan and by --recheck, so a re-examined frame is judged by
     exactly the same code as a normally scanned one.
     """
-    face_detector, plate_net, context, text_detector = detectors
+    face_detector, plate_net, context_model, text_detector = detectors
     width, height = size
     timestamp = index / fps
-    people, vehicles = context_boxes(
-        context, frame, cfg.get("context_score_threshold", 0.3))
+    # The person/vehicle model is the single most expensive thing here - 59ms a
+    # frame against 81ms for an average frame overall - and it runs on every
+    # frame to answer a question whose answer barely changes between them.
+    # Re-using it for a couple of frames, with the boxes grown to allow for
+    # movement, is most of the scan time back.
+    interval = max(1, int(cfg.get("context_interval", 1)))
+    people = vehicles = None
+    fresh = True
+    if context is not None and interval > 1:
+        since = index - context.get("frame", -10 ** 9)
+        if 0 < since < interval:
+            people = _drifted(context["people"], since, cfg, size)
+            vehicles = _drifted(context["vehicles"], since, cfg, size)
+            fresh = False
+    if people is None and vehicles is None:
+        people, vehicles = context_boxes(
+            context_model, frame, cfg.get("context_score_threshold", 0.3))
+        if context is not None:
+            context.update(frame=index, people=people, vehicles=vehicles)
     trusted = [(box, label) for box, label, score in vehicles
                if score >= float(cfg.get("context_score_threshold", 0.3))]
 
@@ -1291,6 +1331,15 @@ def analyse_frame(frame, index, fps, cfg, detectors, size, detections, skipped):
                     if done:
                         record["completed"] = True
                     detections.append(record)
+                continue
+            # The zone, unlike the text pass, needs the carrier to have been
+            # seen on *this* frame. It is already a guess about where a plate
+            # sits on a vehicle, and placing it on a carried, deliberately
+            # over-grown box guesses twice: three of the regions that appeared
+            # when context was first sampled were bands of empty hillside.
+            # Nothing is lost by waiting for the next frame that looked - a
+            # presumed zone bridges gaps of up to `max_bridge_frames_presumed`.
+            if not fresh:
                 continue
             zone = presumed_plate_zone(box, (width, height), cfg)
             if zone is None:
@@ -1559,13 +1608,14 @@ def detect_regions(video_path, cfg):
     def analyse(index, frame):
         nonlocal scanned
         analyse_frame(frame, index, fps, cfg, detectors, (width, height),
-                      detections, skipped)
+                      detections, skipped, context=carried)
         analysed.append(index)
         scanned += 1
         if scanned % 20 == 0 and total:
             print(f"   {index}/{total} frames ({index/total:.0%}) - "
                   f"{len(detections)} regions so far")
 
+    carried = {}
     while True:
         if not capture.grab():
             break
