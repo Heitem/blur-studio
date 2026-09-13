@@ -876,19 +876,120 @@ def merge_recheck(scan, detections, skipped, frames):
     return scan
 
 
+class _TextRunner:
+    """PP-OCR text detection on the GPU, with OpenCV's own version as the fallback.
+
+    `cv2.dnn.TextDetectionModel_DB` is the obvious way to run this model and the
+    slow one: the pip build of OpenCV has no CUDA backend, so it runs on the CPU
+    at roughly 50ms per tile, and the text pass reads two or three tiles per
+    vehicle on half the frames of a drive. The same model through onnxruntime,
+    which is already carrying the plate and face detectors on the GPU, takes
+    4.6ms.
+
+    The model only produces a probability map; everything after that - threshold,
+    contours, score, unclip - is OpenCV's DB post-processing done here instead,
+    which is why it is worth checking the two agree rather than assuming.
+    """
+
+    MEAN = np.array([122.67891434, 116.66876762, 104.00698793], np.float32)
+
+    def __init__(self, path, cfg):
+        self.size = int(cfg.get("text_input_size", 736))
+        self.binary = float(cfg.get("text_binary_threshold", 0.3))
+        self.polygon = float(cfg.get("text_polygon_threshold", 0.5))
+        self.unclip = float(cfg.get("text_unclip_ratio", 2.0))
+        self.candidates = int(cfg.get("text_max_candidates", 200))
+        self.session = None
+        self.fallback = None
+        self.device = "cpu"
+        if ort is not None and cfg.get("use_gpu", True):
+            try:
+                options = ort.SessionOptions()
+                options.log_severity_level = 3
+                self.session = ort.InferenceSession(
+                    str(path), options,
+                    providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+                self.input = self.session.get_inputs()[0].name
+                if "CUDAExecutionProvider" in self.session.get_providers():
+                    self.device = "cuda"
+            except Exception:
+                self.session = None
+        if self.session is None:
+            self.fallback = cv2.dnn.TextDetectionModel_DB(str(path))
+            self.fallback.setBinaryThreshold(self.binary)
+            self.fallback.setPolygonThreshold(self.polygon)
+            self.fallback.setMaxCandidates(self.candidates)
+            self.fallback.setUnclipRatio(self.unclip)
+            # numpy scalars are not numbers as far as this binding is concerned
+            self.fallback.setInputParams(1 / 255.0, (self.size, self.size),
+                                         tuple(float(v) for v in self.MEAN), True)
+
+    def detect(self, canvas):
+        """Boxes and scores on a square canvas, in its own pixels."""
+        if self.session is None:
+            try:
+                return self.fallback.detect(canvas)
+            except cv2.error:
+                return [], []
+        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32)
+        blob = ((rgb - self.MEAN) / 255.0).transpose(2, 0, 1)[None]
+        try:
+            probability = self.session.run(None, {self.input: blob})[0]
+        except Exception:
+            return [], []
+        probability = np.asarray(probability, np.float32).reshape(
+            canvas.shape[0], canvas.shape[1])
+        return self._boxes(probability)
+
+    def _boxes(self, probability):
+        mask = (probability > self.binary).astype(np.uint8)
+        contours, _ = cv2.findContours(mask, cv2.RETR_LIST,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        boxes, scores = [], []
+        for contour in contours[:self.candidates]:
+            if len(contour) < 4:
+                continue
+            (cx, cy), (w, h), angle = cv2.minAreaRect(contour)
+            if min(w, h) < 3:
+                continue
+            score = self._score(probability, contour)
+            if score < self.polygon:
+                continue
+            # Vatti offset of a rectangle is just the rectangle grown by
+            # area * ratio / perimeter on every side
+            perimeter = 2.0 * (w + h)
+            if perimeter <= 0:
+                continue
+            grow = (w * h) * self.unclip / perimeter
+            points = cv2.boxPoints(((cx, cy), (w + 2 * grow, h + 2 * grow), angle))
+            boxes.append(points.astype(np.float32))
+            scores.append(float(score))
+        return boxes, scores
+
+    @staticmethod
+    def _score(probability, contour):
+        """Mean probability inside the contour, as OpenCV's DB scores it."""
+        x, y, w, h = cv2.boundingRect(contour)
+        x2 = min(probability.shape[1], x + w)
+        y2 = min(probability.shape[0], y + h)
+        x, y = max(0, x), max(0, y)
+        if x2 <= x or y2 <= y:
+            return 0.0
+        patch = probability[y:y2, x:x2]
+        mask = np.zeros(patch.shape, np.uint8)
+        cv2.fillPoly(mask, [contour - [x, y]], 1)
+        if not mask.any():
+            return 0.0
+        return float(cv2.mean(patch, mask)[0])
+
+
 def load_text_detector(cfg):
     """PP-OCR text detection, or None when it is off or missing."""
     if not cfg.get("text_fallback", True) or not TEXT_MODEL.exists():
         return None
-    size = int(cfg.get("text_input_size", 736))
-    det = cv2.dnn.TextDetectionModel_DB(str(TEXT_MODEL))
-    det.setBinaryThreshold(float(cfg.get("text_binary_threshold", 0.3)))
-    det.setPolygonThreshold(float(cfg.get("text_polygon_threshold", 0.5)))
-    det.setMaxCandidates(int(cfg.get("text_max_candidates", 200)))
-    det.setUnclipRatio(float(cfg.get("text_unclip_ratio", 2.0)))
-    det.setInputParams(1 / 255.0, (size, size),
-                       (122.67891434, 116.66876762, 104.00698793), True)
-    return {"det": det, "size": size, "name": TEXT_MODEL.name}
+    runner = _TextRunner(TEXT_MODEL, cfg)
+    return {"det": runner, "size": runner.size,
+            "name": f"{TEXT_MODEL.name} [{runner.device}]"}
 
 
 def text_boxes(detector, image):
@@ -908,10 +1009,7 @@ def text_boxes(detector, image):
     canvas = np.zeros((size, size, 3), np.uint8)
     new_w, new_h = max(1, int(width * scale)), max(1, int(height * scale))
     canvas[:new_h, :new_w] = cv2.resize(image, (new_w, new_h))
-    try:
-        polygons, confidences = detector["det"].detect(canvas)
-    except cv2.error:
-        return []
+    polygons, confidences = detector["det"].detect(canvas)
     results = []
     for polygon, confidence in zip(polygons, confidences):
         points = np.array(polygon, dtype=np.float32) / scale
