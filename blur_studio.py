@@ -281,6 +281,55 @@ class Regions:
         self._record(before, self._snapshot([moved]), "carry region on")
         return moved
 
+    def set_span(self, index, first, last, fps):
+        """Move where a region starts or ends, keeping what is inside it.
+
+        Trimming drops the points outside. Extending holds the edge box still
+        rather than carrying its motion on: the subject may have turned, stopped
+        or left, and a box that sits where the plate last was is wrong in a way
+        you can see and correct, where one that flies off on the old heading is
+        wrong somewhere you are not looking.
+        """
+        event = self.events[index]
+        first, last = int(first), int(last)
+        if last < first:
+            return 0
+        before = self._snapshot([index])
+        points = {int(p["frame"]): p for p in (event.get("points") or [])}
+        if not points:
+            return 0
+        low, high = min(points), max(points)
+
+        kept = {f: p for f, p in points.items() if first <= f <= last}
+        for edge, span in ((low, range(first, min(low, last + 1))),
+                           (high, range(max(high + 1, first), last + 1))):
+            region = list(points[edge]["region"])
+            for frame in span:
+                kept.setdefault(frame, {"t": round(frame / fps, 3), "frame": frame,
+                                        "region": list(region), "filled": True})
+        if not kept:
+            return 0
+
+        ordered = [kept[f] for f in sorted(kept)]
+        event["points"] = ordered
+        event["count"] = len(ordered)
+        event["start"] = round(ordered[0]["t"], 3)
+        event["end"] = round(ordered[-1]["t"], 3)
+        event["blur_until"] = event["end"]
+        event["duration"] = round(event["end"] - event["start"], 3)
+        region = list(ordered[0]["region"])
+        for point in ordered[1:]:
+            region = [min(region[0], point["region"][0]),
+                      min(region[1], point["region"][1]),
+                      max(region[2], point["region"][2]),
+                      max(region[3], point["region"][3])]
+        event["region"] = region
+        self.events.sort(key=lambda item: item["start"])
+        self._mark(event)
+        moved = self.events.index(event)
+        self._record(before, self._snapshot([moved]), "change where a region runs")
+        return len(ordered)
+
     def keyframes(self, index):
         """How many of these the person placed, as opposed to tracked or filled."""
         return sum(1 for point in (self.events[index].get("points") or [])
@@ -599,17 +648,21 @@ class Command(QThread):
         super().__init__()
         self.arguments = arguments
         self.process = None
+        self.stopping = False
 
     def run(self):
         self.process = subprocess.Popen(
             [sys.executable, str(HERE / "blur_privacy.py")] + self.arguments,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             encoding="utf-8", errors="replace", bufsize=1, cwd=str(HERE))
+        if self.stopping:                # stopped before the process existed
+            self.process.terminate()
         for text in self.process.stdout:
             self.line.emit(text.rstrip())
         self.ended.emit(self.process.wait())
 
     def stop(self):
+        self.stopping = True
         if self.process and self.process.poll() is None:
             self.process.terminate()
 
@@ -856,6 +909,14 @@ class Studio(QMainWindow):
         self.events_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.events_list.currentRowChanged.connect(self.list_picked)
         self.events_list.itemSelectionChanged.connect(self.list_selection_changed)
+        self.span_label = QLabel("no region selected")
+        self.span_label.setStyleSheet("color:#99a0aa;")
+        self.start_here = QPushButton("Start here")
+        self.start_here.setToolTip("Make the selected region begin at the playhead  ([)")
+        self.start_here.clicked.connect(lambda: self.move_edge("start"))
+        self.end_here = QPushButton("End here")
+        self.end_here.setToolTip("Make the selected region end at the playhead  (])")
+        self.end_here.clicked.connect(lambda: self.move_edge("end"))
         self.delete_button = QPushButton("Delete selected  (Del)")
         self.delete_button.clicked.connect(self.delete_selected)
         select_all = QPushButton("Select all")
@@ -917,6 +978,11 @@ class Studio(QMainWindow):
         right = QVBoxLayout()
         right.addWidget(QLabel("Blur regions   (Ctrl-click or Shift-click for several)"))
         right.addWidget(self.events_list, 1)
+        right.addWidget(self.span_label)
+        edges = QHBoxLayout()
+        edges.addWidget(self.start_here)
+        edges.addWidget(self.end_here)
+        right.addLayout(edges)
         right.addWidget(self.select_all_button)
         right.addWidget(self.delete_button)
 
@@ -965,6 +1031,8 @@ class Studio(QMainWindow):
         QShortcut(QKeySequence("Shift+Left"), self, lambda: self.skip(-5))
         QShortcut(QKeySequence("Shift+Right"), self, lambda: self.skip(5))
         QShortcut(QKeySequence(Qt.Key_Delete), self, self.delete_selected)
+        QShortcut(QKeySequence("["), self, lambda: self.move_edge("start"))
+        QShortcut(QKeySequence("]"), self, lambda: self.move_edge("end"))
         QShortcut(QKeySequence("A"), self, lambda: self.mode.setCurrentIndex(
             0 if self.mode.currentIndex() else 1))
 
@@ -1161,11 +1229,11 @@ class Studio(QMainWindow):
         self.snapper.start()
 
     def snap_failed(self, message):
-        self.snapper = None
+        self._retire("snapper")
         self.note(f"Could not add that: {message}")
 
     def snapped(self, event):
-        self.snapper = None
+        self._retire("snapper")
         into = self._extendable()
         if into is None:
             self.selected = self.regions.add(event)
@@ -1291,8 +1359,57 @@ class Studio(QMainWindow):
             self.undo_action.setEnabled(undo)
             self.redo_action.setEnabled(redo)
 
+    def move_edge(self, which):
+        """Drag the start or end of the selected region to the playhead."""
+        if self.selected < 0 or not self.video:
+            self.note("Select a region first, then move to where it should "
+                      "start or end")
+            return
+        event = self.regions.events[self.selected]
+        fps = self.video.fps
+        first = int(round(event["start"] * fps))
+        last = int(round(event.get("blur_until", event["end"]) * fps))
+        here = self.video.index
+        if which == "start":
+            if here > last:
+                self.note("That is past the end of this region")
+                return
+            first = here
+        else:
+            if here < first:
+                self.note("That is before the start of this region")
+                return
+            last = here
+        was = event.get("duration", 0.0)
+        count = self.regions.set_span(self.selected, first, last, fps)
+        if not count:
+            self.note("Nothing to change")
+            return
+        self.selection = [self.regions.events.index(event)]
+        self.selected = self.selection[0]
+        self.refresh_list()
+        self.redraw()
+        grown = self.regions.events[self.selected]
+        self.note(f"Region now runs {timecode(grown['start'])} to "
+                  f"{timecode(grown['end'])} - {was:.1f}s to {grown['duration']:.1f}s, "
+                  f"{count} frames")
+
+    def _update_span_label(self):
+        if self.selected < 0 or self.selected >= len(self.regions.events):
+            self.span_label.setText("no region selected")
+            self.start_here.setEnabled(False)
+            self.end_here.setEnabled(False)
+            return
+        event = self.regions.events[self.selected]
+        self.span_label.setText(
+            f"{timecode(event['start'])} to {timecode(event.get('blur_until', event['end']))}"
+            f"   ({event.get('duration', 0):.1f}s, {event.get('count', 0)} frames)")
+        self.start_here.setEnabled(True)
+        self.end_here.setEnabled(True)
+
     def _update_delete_button(self):
         self._update_history_buttons()
+        self._update_span_label()
         count = len(self.selection)
         self.delete_button.setText(
             "Delete selected  (Del)" if count <= 1
@@ -1362,6 +1479,18 @@ class Studio(QMainWindow):
     def note(self, text):
         self.log.setText(text)
 
+    def _retire(self, name):
+        """Drop a worker only once its run() has returned.
+
+        Workers report as their last act, so this slot can run while run() is
+        still unwinding. Dropping the last reference then destroys a running
+        QThread, which Qt treats as fatal and aborts the whole app.
+        """
+        thread = getattr(self, name)
+        if thread is not None:
+            thread.wait()
+        setattr(self, name, None)
+
     def _start(self, arguments, label):
         if self.job:
             QMessageBox.information(self, "Blur Studio",
@@ -1380,7 +1509,7 @@ class Studio(QMainWindow):
             self.note(text.strip())
 
     def _job_done(self, code, label):
-        self.job = None
+        self._retire("job")
         self.progress.setVisible(False)
         if code == 0:
             self.note(f"{label} finished")
@@ -1478,6 +1607,10 @@ class Studio(QMainWindow):
         self.timer.stop()
         if self.job:
             self.job.stop()
+            self.job.wait()
+        if self.snapper:
+            self.note("Finishing the last mark before closing...")
+            self.snapper.wait()
         if self.video:
             self.video.release()
         event.accept()
