@@ -7,13 +7,53 @@ line, and a report made on the command line still opens here.
 """
 
 import copy
+import faulthandler
 import json
 import subprocess
 import sys
+import threading
+import traceback
+from datetime import datetime
 from pathlib import Path
 
+CRASH_LOG = Path(__file__).resolve().parent / "blur_studio.log"
+
+
+def open_crash_log(path=CRASH_LOG):
+    """Send anything fatal to a file, since pythonw has no console to show it.
+
+    Returns the stream, and whether the previous session ended without closing.
+    """
+    crashed = False
+    if path.exists():
+        tail = path.read_text(encoding="utf-8", errors="replace")[-20000:]
+        last = tail.rfind("=== started")
+        crashed = last >= 0 and "=== closed" not in tail[last:]
+        if path.stat().st_size > 1_000_000:
+            path.replace(path.with_name(path.name + ".old"))
+    stream = open(path, "a", encoding="utf-8", buffering=1)
+    stream.write(f"=== started {datetime.now():%Y-%m-%d %H:%M:%S}\n")
+    faulthandler.enable(stream)             # segfaults and access violations
+
+    def report(kind, value, trace):
+        stream.write(f"--- {datetime.now():%H:%M:%S} unhandled {kind.__name__}\n")
+        traceback.print_exception(kind, value, trace, file=stream)
+        stream.flush()
+
+    sys.excepthook = report
+    threading.excepthook = lambda a: report(a.exc_type, a.exc_value, a.exc_traceback)
+    if sys.stderr is None:                  # pythonw
+        sys.stderr = stream
+    return stream, crashed
+
+
+# Before the heavy imports, so a failure loading torch or Qt is caught too
+CRASH_STREAM, CRASHED_BEFORE = (open_crash_log() if __name__ == "__main__"
+                                else (None, False))
+
 import cv2
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRectF, QPointF
+from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QRectF, QPointF, QtMsgType,
+                            qInstallMessageHandler)
 from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
@@ -1616,12 +1656,32 @@ class Studio(QMainWindow):
         event.accept()
 
 
+def log_qt_messages(stream):
+    """Qt explains a fatal abort only through this handler, just before it dies."""
+    def handle(mode, _context, message):
+        if mode == QtMsgType.QtDebugMsg or mode == QtMsgType.QtInfoMsg:
+            return
+        level = {QtMsgType.QtWarningMsg: "warning", QtMsgType.QtCriticalMsg: "critical",
+                 QtMsgType.QtFatalMsg: "FATAL"}.get(mode, str(mode))
+        stream.write(f"--- {datetime.now():%H:%M:%S} Qt {level}: {message}\n")
+        stream.flush()
+    qInstallMessageHandler(handle)
+
+
 def main():
     application = QApplication(sys.argv)
     application.setApplicationName("Blur Studio")
+    if CRASH_STREAM:
+        log_qt_messages(CRASH_STREAM)
     window = Studio()
     window.show()
-    sys.exit(application.exec())
+    if CRASHED_BEFORE:
+        window.note(f"The last session ended unexpectedly - {CRASH_LOG.name} "
+                    "next to the app says why")
+    code = application.exec()
+    if CRASH_STREAM:
+        CRASH_STREAM.write(f"=== closed {datetime.now():%Y-%m-%d %H:%M:%S}\n")
+    sys.exit(code)
 
 
 if __name__ == "__main__":
