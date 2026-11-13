@@ -144,31 +144,46 @@ def build(args):
     manifest, counts = [], {"positive": 0, "background": 0, "ambiguous": 0,
                             "unreadable": 0}
     pairs = list(zip(args.inputs[0::2], args.inputs[1::2]))
-    scenes_seen = {}
+    labelled = []
     for report_path, video in pairs:
         report = json.load(open(report_path, encoding="utf-8"))
         boxes, sampled, scene_of = frames_to_label(report, args.tracked_every)
-        scenes = sorted(set(scene_of.values()))
-        print(f"{Path(report_path).name}: {len(sampled)} frames from {len(scenes)} scenes")
-        few = len(scenes) < VAL_SHARE
-        if few:
-            print("  fewer scenes than a fair split needs - splitting by frame blocks, "
-                  "which leaks between halves: fine for testing the tools, not for a verdict")
+        labelled.append((report_path, video, boxes, sampled, scene_of))
+        print(f"{Path(report_path).name}: {len(sampled)} frames from "
+              f"{len(set(scene_of.values()))} scenes")
+    # Decided over every input at once: a drive with one scene is fine when the
+    # others supply the rest. Scenes are ranked by hash and every fifth held
+    # out, so the share is exact where a hash taken modulo 5 drifted to 12%.
+    keys = sorted({f"{Path(video).name}:{s}" for _r, video, _b, _f, scene_of in labelled
+                   for s in scene_of.values()},
+                  key=lambda k: hashlib.sha1(k.encode()).hexdigest())
+    held_out = set(keys[::VAL_SHARE])
+    few = len(keys) < VAL_SHARE
+    if few:
+        print("fewer scenes than a fair split needs - splitting by frame blocks, which "
+              "leaks between halves: fine for testing the tools, not for a verdict")
+    scenes_seen = {}
+    for report_path, video, boxes, sampled, scene_of in labelled:
         capture = cv2.VideoCapture(str(video))
         if not capture.isOpened():
             sys.exit(f"cannot open {video}")
+        position = None                     # the frame the next read() returns
         for count, frame_no in enumerate(sampled, 1):
-            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+            # Marks come in runs a few frames apart, and a seek decodes from the
+            # last keyframe, so reading on is cheaper than seeking when close
+            if position is None or not 0 <= frame_no - position <= 90:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+            else:
+                for _ in range(frame_no - position):
+                    capture.grab()
             ok, frame = capture.read()
+            position = frame_no + 1
             if not ok:
                 counts["unreadable"] += 1
                 continue
             height, width = frame.shape[:2]
             scene = f"{Path(video).name}:{scene_of[frame_no]}"
-            if few:
-                val = (frame_no // 10) % VAL_SHARE == 0
-            else:
-                val = int(hashlib.sha1(scene.encode()).hexdigest(), 16) % VAL_SHARE == 0
+            val = (frame_no // 10) % VAL_SHARE == 0 if few else scene in held_out
             split = "val" if val else "train"
             scenes_seen.setdefault(split, set()).add(scene)
             labels = boxes[frame_no]
