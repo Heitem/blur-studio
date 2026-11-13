@@ -72,6 +72,12 @@ def _first_existing(names):
 
 
 PLATE_MODEL = _first_existing(PLATE_MODELS)
+
+
+def plate_model_path(cfg):
+    """privacy.plate_model when set - a file in models/ - else the best one present."""
+    name = str(cfg.get("plate_model") or "").strip()
+    return MODEL_DIR / name if name else PLATE_MODEL
 # Generic scene-text detection, used only where the plate detector came up empty.
 # A plate the plate model cannot recognise is still readable characters: on the
 # truck at 7:04 all three plate models return nothing at any confidence while this
@@ -133,12 +139,14 @@ def load_detectors(cfg):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         context = (model.to(device).eval(), weights.transforms(), device)
     if cfg.get("blur_plates", True):
-        if not PLATE_MODEL.exists():
+        path = plate_model_path(cfg)
+        if not path.exists():
             raise FileNotFoundError(
-                f"Plate model missing: {PLATE_MODEL}. "
+                f"Plate model missing: {path}. "
                 "Fetch license-plate-finetune-v1s.onnx from the HuggingFace repo "
-                "morsetechlab/yolov11-license-plate-detection")
-        plate = _YoloRunner(PLATE_MODEL, cfg.get("use_gpu", True))
+                "morsetechlab/yolov11-license-plate-detection, or train one with "
+                "train_plates.py")
+        plate = _YoloRunner(path, cfg.get("use_gpu", True))
     text = load_text_detector(cfg) if cfg.get("blur_plates", True) else None
     return face, plate, context, text
 
@@ -1700,7 +1708,7 @@ def detect_regions(video_path, cfg):
     print(f"🔍 Scanning {Path(video_path).name} ({width}x{height}, {total} frames) "
           f"{'every frame' if step == 1 else f'every {interval:.3g}s'}")
     print(f"   faces: {face_detector['name'] if face_detector else 'off'} | "
-          f"plates: {f'{PLATE_MODEL.name} tiled [{plate_net.device}]' if plate_net else 'off'}"
+          f"plates: {f'{plate_net.name} tiled [{plate_net.device}]' if plate_net else 'off'}"
           f"{' | text fallback: ' + text_detector['name'] if text_detector else ''}")
 
     detections = []
@@ -2802,7 +2810,7 @@ def main():
         "sample_interval": cfg["sample_interval"],
         "detector": {
             "faces": scan.get("face_detector", "off"),
-            "plates": "YOLOv11 tiled " + PLATE_MODEL.name if cfg["blur_plates"] else "off",
+            "plates": "tiled " + plate_model_path(cfg).name if cfg["blur_plates"] else "off",
         },
         "events": events,
         "scan": {k: scan[k] for k in
