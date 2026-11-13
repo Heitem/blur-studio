@@ -56,7 +56,7 @@ from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QRectF, QPointF, QtMsgT
                             qInstallMessageHandler)
 from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QSlider,
@@ -716,7 +716,8 @@ class Snap(QThread):
 
     detectors = None
 
-    def __init__(self, video_path, frame_index, point, kind, cfg, hold, box=None):
+    def __init__(self, video_path, frame_index, point, kind, cfg, hold, box=None,
+                 until_gone=False):
         super().__init__()
         self.video_path = video_path
         self.frame_index = int(frame_index)
@@ -725,6 +726,7 @@ class Snap(QThread):
         self.cfg = cfg
         self.hold = float(hold)
         self.box = box          # given when the box was drawn, not clicked
+        self.until_gone = until_gone
 
     def run(self):
         try:
@@ -737,15 +739,18 @@ class Snap(QThread):
                 self.failed.emit("Could not read that frame")
                 return
             height, width = frame.shape[:2]
+            if Snap.detectors is None and (self.box is None or self.until_gone):
+                self.note.emit("Loading detectors (first time only)...")
+                Snap.detectors = bp.load_detectors(self.cfg)
             if self.box is not None:
                 box = bp.clamp(list(self.box), width, height)
             else:
-                if Snap.detectors is None:
-                    self.note.emit("Loading detectors (first time only)...")
-                    Snap.detectors = bp.load_detectors(self.cfg)
                 box = self._find(frame, width, height)
-            self.note.emit("Following it through the shot...")
-            points = self._track(capture, frame, box, fps, total, width, height)
+            if self.until_gone:
+                points = self._follow(capture, frame, box, fps, total, width, height)
+            else:
+                self.note.emit("Following it through the shot...")
+                points = self._track(capture, frame, box, fps, total, width, height)
             capture.release()
             points.sort(key=lambda point: point["frame"])
             first, last = points[0]["t"], points[-1]["t"]
@@ -878,6 +883,201 @@ class Snap(QThread):
                 index = nxt
         return points
 
+    # -- following until the subject has gone ------------------------------
+    def _net(self):
+        """The YOLO runner for this kind, or None when there is none to ask."""
+        face_net, plate_net, _context, _text = Snap.detectors or (None,) * 4
+        net = plate_net if self.kind == "plate" else face_net
+        return net if isinstance(net, bp._YoloRunner) else None
+
+    def _redetect(self, net, image, around):
+        """The detector's box for the subject near `around`, or None.
+
+        A crop at least 4x the box, scaled to the model's 640: large enough that
+        the model sees the whole subject rather than a magnified piece of it. A
+        fragment inside the box would still have little overlap with it, so the
+        IoU floor turns those away.
+        """
+        height, width = image.shape[:2]
+        box_w, box_h = around[2] - around[0], around[3] - around[1]
+        side = max(320.0, 4.0 * max(box_w, box_h))
+        cx, cy = (around[0] + around[2]) / 2, (around[1] + around[3]) / 2
+        x1, y1 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+        x2, y2 = int(min(width, cx + side / 2)), int(min(height, cy + side / 2))
+        if x2 - x1 < 16 or y2 - y1 < 16:
+            return None
+        blob, scales = bp._letterbox_blob([image[y1:y2, x1:x2]], 640)
+        conf = float(self.cfg.get("follow_confidence", 0.2))
+        best = None
+        for box, _score in bp._decode(net(blob)[0], scales[0], conf):
+            box = [box[0] + x1, box[1] + y1, box[2] + x1, box[3] + y1]
+            overlap = _iou(box, around)
+            if overlap >= 0.3 and (best is None or overlap > best[0]):
+                best = (overlap, box)
+        return best[1] if best else None
+
+    @staticmethod
+    def _relation(box, raw):
+        """How the box sits on the detector's box: offset, width, and its shape.
+
+        The detector sets where the box goes and how wide; the shape stays the
+        clicked box's. A plate is rigid, while the detector's boxes on a distant
+        one come out thin: copying their shape left the van at 42:00 under a
+        43x6 blur on a plate 12px tall.
+        """
+        raw_w = max(1.0, raw[2] - raw[0])
+        return (((box[0] + box[2]) - (raw[0] + raw[2])) / 2 / raw_w,
+                ((box[1] + box[3]) - (raw[1] + raw[3])) / 2 / raw_w,
+                (box[2] - box[0]) / raw_w,
+                (box[2] - box[0]) / max(1.0, box[3] - box[1]))
+
+    @staticmethod
+    def _apply(relation, raw):
+        """The box that sits on `raw` the way the first one sat on its own."""
+        dx, dy, scale, aspect = relation
+        raw_w = raw[2] - raw[0]
+        cx = (raw[0] + raw[2]) / 2 + dx * raw_w
+        cy = (raw[1] + raw[3]) / 2 + dy * raw_w
+        half_w = scale * raw_w / 2
+        return [cx - half_w, cy - half_w / aspect, cx + half_w, cy + half_w / aspect]
+
+    def _frames(self, capture, direction, total, limit):
+        """Frames moving away from the clicked one, without holding them all.
+
+        Forwards is one sequential read. Backwards cannot be, so it reads short
+        stretches forwards and hands them out in reverse; holding a whole span
+        would be about 10MB a frame at 2560x1314.
+        """
+        if direction == 1:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, self.frame_index + 1)
+            for index in range(self.frame_index + 1, self.frame_index + 1 + limit):
+                if total and index >= total:
+                    return
+                ok, image = capture.read()
+                if not ok:
+                    return
+                yield index, image
+            return
+        end, handed = self.frame_index - 1, 0
+        while end >= 0 and handed < limit:
+            start = max(0, end - 23, end - (limit - handed) + 1)
+            capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+            stretch = []
+            for index in range(start, end + 1):
+                ok, image = capture.read()
+                if not ok:
+                    break
+                stretch.append((index, image))
+            if not stretch:
+                return
+            for item in reversed(stretch):
+                handed += 1
+                yield item
+            end = start - 1
+
+    def _follow(self, capture, frame, box, fps, total, width, height):
+        """Follow the subject both ways for as long as the detector sees it.
+
+        The template follower carries the box from frame to frame and the
+        detector re-finds the subject around it every follow_detect_every
+        frames, re-anchoring the box so it cannot drift. Past the last sighting
+        the template gets the leash it always had - the Follow-for time, or
+        follow_patience if longer - and stops sooner if it loses the subject.
+
+        So the detector only ever extends a follow. Cutting back to the last
+        sighting was tried and was worse than not detecting at all: on the van
+        at 42:00, which the plate model barely sees, it covered 151-170 where
+        the template alone held 135-170. On its own, unleashed, the template
+        would follow road texture for the whole cap.
+        """
+        net = self._net()
+        relation = None
+        if net is not None:
+            raw = self._redetect(net, frame, box)
+            if raw is not None:
+                relation = self._relation(box, raw)
+        if relation is None:
+            self.note.emit("The detector cannot see this one - following it for "
+                           f"{self.hold:g}s each way instead (Esc stops)")
+        else:
+            self.note.emit("Following it until it leaves the picture (Esc stops)...")
+        points = [{"t": round(self.frame_index / fps, 3), "mark": True,
+                   "frame": self.frame_index, "region": [float(v) for v in box]}]
+        grey = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        for direction in (1, -1):
+            if self.isInterruptionRequested():
+                break
+            points += self._follow_one_way(capture, grey, box, relation, net, direction,
+                                           fps, total, width, height)
+        return points
+
+    def _follow_one_way(self, capture, grey, box, relation, net, direction, fps, total,
+                        width, height):
+        cfg = self.cfg
+        every = max(1, int(cfg.get("follow_detect_every", 2)))
+        unseen_limit = max(1, int(round(self.hold * fps)))
+        leash = max(unseen_limit, every,
+                    int(round(float(cfg.get("follow_patience", 1.0)) * fps)))
+        limit = int(round(float(cfg.get("follow_max_seconds", 30.0)) * fps))
+        region = list(box)
+        shape = (box[2] - box[0]) / max(1.0, box[3] - box[1])
+        follower = bp.RegionFollower(grey, region, cfg)
+        seen = 0 if relation is not None else None     # step it was last seen at
+        kept = []
+        for step, (index, image) in enumerate(self._frames(capture, direction, total,
+                                                           limit), start=1):
+            if self.isInterruptionRequested():
+                break
+            if seen is None and step > unseen_limit:
+                break
+            if seen is not None and step - seen > leash:
+                break
+            if step % 30 == 0:
+                self.note.emit(f"Following it {'forwards' if direction == 1 else 'back'}"
+                               f"... {step / fps:.1f}s so far (Esc stops)")
+            grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            moved = follower.step(grey) if follower is not None else None
+            found = None
+            if net is not None and (step % every == 0 or moved is None):
+                raw = self._redetect(net, image, moved or region)
+                if raw is not None:
+                    if relation is None:                # first sighting sets the shape
+                        relation = self._relation(moved or region, raw)
+                    found = bp.clamp(self._apply(relation, raw), width, height)
+            if found is not None:
+                region, seen = found, step
+                follower = bp.RegionFollower(grey, region, cfg)
+            elif moved is not None:
+                # Back to the clicked shape: the template rounds each size down
+                # to whole pixels, which on a plate 9px tall flattens the box a
+                # little more every frame - 3.2 to 4.6 on the van at 42:00
+                cx, cy = (moved[0] + moved[2]) / 2, (moved[1] + moved[3]) / 2
+                half_w = (moved[2] - moved[0]) / 2
+                region = bp.clamp([cx - half_w, cy - half_w / shape,
+                                   cx + half_w, cy + half_w / shape], width, height)
+                follower.region = list(region)
+            elif seen is None:
+                break                   # the template lost one the detector never saw
+            else:
+                # Hidden or gone. Only the detector may pick it up again: a
+                # template that has lost its subject resumes on whatever it next
+                # matches - on the van at 42:00, bodywork, then trees, then road.
+                follower = None
+                continue
+            kept.append({"t": round(index / fps, 3), "frame": index,
+                         "region": [float(v) for v in region]})
+        return kept
+
+
+def _iou(a, b):
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    overlap = (x2 - x1) * (y2 - y1)
+    return overlap / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1])
+                      - overlap)
+
 
 class Studio(QMainWindow):
     def __init__(self):
@@ -937,6 +1137,12 @@ class Studio(QMainWindow):
         self.hold.setValue(1.0)
         self.hold.setSingleStep(0.5)
         self.hold.setSuffix(" s each way")
+        self.until_gone = QCheckBox("until gone")
+        self.until_gone.setChecked(True)
+        self.until_gone.setToolTip(
+            "Keep blurring a clicked plate until it leaves the picture, with the "
+            "detector re-finding it as it goes.\nOne the detector cannot see is "
+            "followed for the time on the left instead. Esc stops a follow early.")
 
         self.undo_button = QPushButton("Undo")
         self.undo_button.setToolTip("Undo the last change  (Ctrl+Z)")
@@ -1002,6 +1208,7 @@ class Studio(QMainWindow):
         tools.addWidget(self.kind)
         tools.addWidget(QLabel("Follow for:"))
         tools.addWidget(self.hold)
+        tools.addWidget(self.until_gone)
         tools.addSpacing(18)
         tools.addWidget(self.undo_button)
         tools.addWidget(self.redo_button)
@@ -1071,6 +1278,7 @@ class Studio(QMainWindow):
         QShortcut(QKeySequence("Shift+Left"), self, lambda: self.skip(-5))
         QShortcut(QKeySequence("Shift+Right"), self, lambda: self.skip(5))
         QShortcut(QKeySequence(Qt.Key_Delete), self, self.delete_selected)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop_follow)
         QShortcut(QKeySequence("["), self, lambda: self.move_edge("start"))
         QShortcut(QKeySequence("]"), self, lambda: self.move_edge("end"))
         QShortcut(QKeySequence("A"), self, lambda: self.mode.setCurrentIndex(
@@ -1253,8 +1461,8 @@ class Studio(QMainWindow):
         if self.snapper:
             # Dropping the mark silently would be the worst of the options: the
             # box vanishes and nothing says why
-            self.note("Still following the last mark - give it a moment and "
-                      "place this one again")
+            self.note("Still following the last mark - give it a moment (Esc stops "
+                      "it) and place this one again")
             return
         self.timer.stop()
         self.play_button.setText("Play")
@@ -1262,11 +1470,17 @@ class Studio(QMainWindow):
                   else "Looking for a plate where you clicked...")
         self.snapper = Snap(self.video.path, self.video.index, (x, y),
                             self.kind.currentText(), self.cfg, self.hold.value(),
-                            box=box)
+                            box=box, until_gone=self.until_gone.isChecked())
         self.snapper.note.connect(self.note)
         self.snapper.ready.connect(self.snapped)
         self.snapper.failed.connect(self.snap_failed)
         self.snapper.start()
+
+    def stop_follow(self):
+        """Cut a long follow short, keeping what has been followed so far."""
+        if self.snapper:
+            self.snapper.requestInterruption()
+            self.note("Stopping - keeping what was followed so far...")
 
     def snap_failed(self, message):
         self._retire("snapper")
@@ -1650,6 +1864,7 @@ class Studio(QMainWindow):
             self.job.wait()
         if self.snapper:
             self.note("Finishing the last mark before closing...")
+            self.snapper.requestInterruption()
             self.snapper.wait()
         if self.video:
             self.video.release()
