@@ -1916,12 +1916,140 @@ def scan_markers(video_path, cfg, markers):
     }
 
 
+def follow_markers(video_path, cfg, markers):
+    """One region per Resolve marker: find the marked subject, follow it with SAM.
+
+    On the marker frame (or a few frames either side, if nothing is found there)
+    the detector looks for the marker's kind. When several turn up, the plate
+    model's own boxes beat text-reader boxes, which are mostly signs, and the
+    most confident wins - right for about 9 markers in 10 on hand-marked footage.
+    Close calls are flagged so they can be checked. SAM then follows the chosen
+    subject both ways until it leaves the picture.
+    """
+    import sam_follow
+    face_detector, plate_net, context, text_detector = load_detectors(cfg)
+    follower = sam_follow.SamFollower()
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise RuntimeError("Cannot open " + str(video_path))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    late = [m for m in markers if not 0 <= m["t"] * fps < total]
+    if late:
+        raise SystemExit(f"{len(late)} marker(s) fall outside this {total / fps:.0f}s video "
+                         f"(first at {late[0]['t']:.1f}s) - is it the export of that "
+                         "timeline, and does the timeline start at --timeline-start?")
+    tuned = {"face": dict(cfg, presume_plate_zone=False), "plate": cfg}
+    detectors = {"face": (face_detector, None, context, None),
+                 "plate": (None, plate_net, context, text_detector)}
+    reach = int(round(float(cfg.get("follow_max_seconds", 30.0)) * fps))
+    patience = max(1, int(round(float(cfg.get("sam_patience_seconds", 0.5)) * fps)))
+    min_width = float(cfg.get("sam_min_plate_px", 16))
+    offsets = [0] + [d * k for k in (3, 6, 10, 15) for d in (1, -1)]
+    print(f"🎯 Following {len(markers)} marker(s) in {Path(video_path).name} with SAM")
+
+    events, analysed, started = [], set(), time.time()
+    for number, marker in enumerate(markers, 1):
+        kind, centre = marker["kind"], int(round(marker["t"] * fps))
+        candidates, at = [], centre
+        for offset in offsets:
+            at = centre + offset
+            if not 0 <= at < total:
+                continue
+            capture.set(cv2.CAP_PROP_POS_FRAMES, at)
+            ok, image = capture.read()
+            if not ok:
+                continue
+            found, skipped = [], []
+            analyse_frame(image, at, fps, tuned[kind], detectors[kind], (width, height),
+                          found, skipped, context={})
+            candidates = [d for d in found if d["kind"] == kind and not d.get("presumed")]
+            if candidates:
+                break
+        # Plate-model boxes first, then the most confident
+        candidates.sort(key=lambda d: (bool(d.get("from_text")), -d["score"]))
+        taken = [e for e in events if e["kind"] == kind]
+        free = [d for d in candidates
+                if not any(at in e["_boxes"] and _overlaps(e["_boxes"][at], d["region"])
+                           for e in taken)]
+        label = f"   marker {number}/{len(markers)} {kind} at {_timestamp(marker['t'])}"
+        if not candidates:
+            marker["found"] = False
+            print(f"{label}: NOTHING FOUND")
+            continue
+        if not free:
+            marker["found"] = True
+            marker["same_as_previous"] = True
+            print(f"{label}: already followed by an earlier marker")
+            continue
+        choice = free[0]
+        model = [d for d in free if not d.get("from_text")]
+        marker["ambiguous"] = (len(model) > 1 and model[1]["score"] > model[0]["score"] - 0.1)
+        box = [float(v) for v in choice["region"]]
+        shape = (box[2] - box[0]) / max(1.0, box[3] - box[1]) if kind == "plate" else None
+        boxes = sam_follow.follow_both_ways(follower, capture, at, box, reach, patience,
+                                            shape=shape, min_width=min_width)
+        analysed.update(boxes)
+        frames = sorted(boxes)
+        first, last = frames[0] / fps, frames[-1] / fps
+        events.append({
+            "kind": kind, "start": round(first, 3), "end": round(last, 3),
+            "blur_until": round(last, 3), "duration": round(last - first, 3),
+            "region": [min(b[0] for b in boxes.values()), min(b[1] for b in boxes.values()),
+                       max(b[2] for b in boxes.values()), max(b[3] for b in boxes.values())],
+            "count": len(frames), "max_score": round(float(choice["score"]), 3),
+            "source": "marker", "marker": marker.get("name", ""),
+            "points": [{"t": round(f / fps, 3), "frame": f, "region": boxes[f]} for f in frames],
+            "_boxes": boxes,
+        })
+        marker.update(found=True, start=round(first, 3), end=round(last, 3))
+        print(f"{label}: {_timestamp(first)}-{_timestamp(last)}"
+              + ("  (several close candidates - check it)" if marker["ambiguous"] else ""))
+    capture.release()
+    for event in events:
+        del event["_boxes"]
+    missing = [m for m in markers if not m.get("found")]
+    unsure = [m for m in markers if m.get("ambiguous")]
+    print(f"   ✓ {len(events)} region(s) for {len(markers)} marker(s) in "
+          f"{time.time() - started:.0f}s")
+    if missing:
+        print(f"   ⚠️  nothing found at {len(missing)} marker(s), mark those by hand: "
+              + ", ".join(f"{_timestamp(m['t'])} {m['kind']}" for m in missing))
+    if unsure:
+        print(f"   ⚠️  check {len(unsure)} marker(s) where several were close: "
+              + ", ".join(f"{_timestamp(m['t'])} {m['kind']}" for m in unsure))
+    return {
+        "video": str(video_path), "width": width, "height": height, "fps": fps,
+        "frame_count": total, "sample_interval": 1 / fps,
+        "face_detector": face_detector["name"] if face_detector else "off",
+        "detections": [], "skipped": [], "analysed": sorted(analysed),
+        "markers": markers, "events": sorted(events, key=lambda e: e["start"]),
+    }
+
+
 def _overlaps(a, b):
     return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
 
 
-def _centre_gap(a, b):
-    return math.hypot((a[0] + a[2] - b[0] - b[2]) / 2, (a[1] + a[3] - b[1] - b[3]) / 2)
+def _predicted_centre(points, t, fps, history=10):
+    """Where a track's centre should be at t, moving as over its last frames."""
+    last = points[-1]
+    cx = (last["region"][0] + last["region"][2]) / 2
+    cy = (last["region"][1] + last["region"][3]) / 2
+    older = next((p for p in points[-2::-1]
+                  if (last["t"] - p["t"]) * fps >= min(history, 3)
+                  or p is points[0]), None)
+    if older is None or last["t"] <= older["t"]:
+        return cx, cy
+    span = last["t"] - older["t"]
+    if span * fps > history * 2:
+        return cx, cy
+    ox = (older["region"][0] + older["region"][2]) / 2
+    oy = (older["region"][1] + older["region"][3]) / 2
+    k = (t - last["t"]) / span
+    return cx + (cx - ox) * k, cy + (cy - oy) * k
 
 
 def _union(a, b):
@@ -2109,35 +2237,75 @@ def group_events(scan, cfg):
     renderer interpolates between the points instead.
     """
     hold = float(cfg.get("hold_seconds", max(0.2, scan["sample_interval"] * 1.5)))
-    # A 14px plate jitters more than its own width between frames, so strict
-    # overlap split one plate into dozens of tracks
+    # Strict overlap split one plate into many regions: the detector misses it
+    # for a few frames, and a close car moves 2-3 plate widths per frame. Link
+    # across short misses to where the track's own motion says it should be.
     slack = float(cfg.get("link_slack", 0.5))
+    motion = float(cfg.get("link_motion_slack", 0.8))
+    face_motion = float(cfg.get("link_face_motion_slack", motion))
+    reach = max(hold, float(cfg.get("link_gap_seconds", 0.5)))
+    ratio = float(cfg.get("link_size_ratio", 3.0))
+    low_ratio = 1.0 / ratio
+    floor = float(cfg.get("link_min_px", 20))
+    first_jump = float(cfg.get("link_face_first_jump", 6.0))
+    fps = float(scan.get("fps") or 30.0)
+    frame_w = float(scan.get("width") or 10 ** 6)
+    frame_h = float(scan.get("height") or 10 ** 6)
+    ordered = sorted(scan["detections"], key=lambda d: (d["kind"], d["timestamp"]))
+    # Real boxes first. A presumed zone stands in for a plate the frame did not
+    # read, so one that falls on a plate already being followed is dropped
+    # rather than started as a second region on the same car.
+    real = [d for d in ordered if not d.get("presumed")]
+    guessed = [d for d in ordered if d.get("presumed")]
     tracks = []
-    for det in sorted(scan["detections"], key=lambda d: (d["kind"], d["timestamp"])):
+
+    def link(det, candidates):
         match, best = None, None
-        for track in reversed(tracks):
-            if track["kind"] != det["kind"]:
-                continue
-            if det["timestamp"] - track["end"] > hold:
+        dx1, dy1, dx2, dy2 = det["region"]
+        for track in candidates:
+            gap = det["timestamp"] - track["end"]
+            if track["kind"] != det["kind"] or gap > reach:
                 continue
             last = track["points"][-1]
             if last["t"] == det["timestamp"]:
-                continue  # one region per track per frame
-            if not _overlaps(expand(last["region"], slack), det["region"]):
+                # A second box on the same plate in the same frame joins it
+                if _overlaps(last["region"], det["region"]):
+                    return track
+                continue  # otherwise one region per track per frame
+            lx1, ly1, lx2, ly2 = last["region"]
+            width = max(1.0, lx2 - lx1)
+            # A plate leaving the picture is clipped and shrinks fast
+            low = 0.1 if dx1 <= 1 or dx2 >= frame_w - 1 or dy2 >= frame_h - 1 else low_ratio
+            if not low <= (dx2 - dx1) / width <= ratio:
                 continue
-            gap = _centre_gap(last["region"], det["region"])
-            if best is None or gap < best:
-                match, best = track, gap
+            px, py = _predicted_centre(track["points"], det["timestamp"], fps)
+            error = math.hypot((dx1 + dx2) / 2 - px, (dy1 + dy2) / 2 - py)
+            size = max(width, dx2 - dx1, floor)
+            moves = face_motion if det["kind"] == "face" else motion
+            allowed = size * (slack + moves * math.sqrt(max(1.0, gap * fps)))
+            if det["kind"] == "face" and len(track["points"]) == 1:
+                # A passer-by sweeps outward 3-7 face widths a frame, and with
+                # one point there is no motion yet to predict from
+                lcx, dcx = (lx1 + lx2) / 2, (dx1 + dx2) / 2
+                if (dcx - lcx) * (lcx - frame_w / 2) >= 0:
+                    allowed = max(allowed, size * first_jump * math.sqrt(max(1.0, gap * fps)))
+            if error > allowed:
+                continue
+            if best is None or error / width < best:
+                match, best = track, error / width
+        return match
+
+    def add(det, match):
         point = {"t": det["timestamp"], "frame": det.get("frame"),
                  "region": list(det["region"])}
-        if det.get("bridged"):
-            point["bridged"] = True
-        if det.get("presumed"):
-            point["presumed"] = True
-        if det.get("from_text"):
-            point["from_text"] = True
-        if det.get("completed"):
-            point["completed"] = True
+        for flag in ("bridged", "presumed", "from_text", "completed"):
+            if det.get(flag):
+                point[flag] = True
+        if match and match["points"][-1]["t"] == det["timestamp"]:
+            last = match["points"][-1]
+            last["region"] = _union(last["region"], det["region"])
+            match["region"] = _union(match["region"], det["region"])
+            return
         if match:
             match["end"] = det["timestamp"]
             match["count"] += 1
@@ -2146,19 +2314,43 @@ def group_events(scan, cfg):
             match["max_score"] = max(match["max_score"], det["score"])
             if det.get("manual"):
                 match["source"] = "manual"
-        else:
-            track = {
-                "kind": det["kind"], "start": det["timestamp"], "end": det["timestamp"],
-                "region": list(det["region"]), "count": 1, "max_score": det["score"],
-                "points": [point],
-            }
-            if det.get("manual"):
-                track["source"] = "manual"
-            tracks.append(track)
+            return
+        track = {
+            "kind": det["kind"], "start": det["timestamp"], "end": det["timestamp"],
+            "region": list(det["region"]), "count": 1, "max_score": det["score"],
+            "points": [point],
+        }
+        if det.get("manual"):
+            track["source"] = "manual"
+        tracks.append(track)
+
+    for det in real:
+        add(det, link(det, reversed(tracks)))
+    followed = list(tracks)
+    for det in guessed:
+        t = det["timestamp"]
+        if any(track["kind"] == det["kind"] and track["start"] - hold <= t <= track["end"] + hold
+               and _overlaps(det["region"], _box_between(track["points"], t))
+               for track in followed):
+            continue
+        add(det, link(det, [track for track in reversed(tracks) if track not in followed]))
     for track in tracks:
         track["blur_until"] = round(track["end"] + hold, 3)
         track["duration"] = round(track["blur_until"] - track["start"], 3)
     return sorted(tracks, key=lambda t: t["start"])
+
+
+def _box_between(points, t):
+    """A track's box at t, on a straight line between its neighbouring points."""
+    times = [p["t"] for p in points]
+    i = bisect.bisect_left(times, t)
+    if i == 0:
+        return points[0]["region"]
+    if i == len(points):
+        return points[-1]["region"]
+    a, b = points[i - 1], points[i]
+    k = (t - a["t"]) / max(1e-6, b["t"] - a["t"])
+    return [x + (y - x) * k for x, y in zip(a["region"], b["region"])]
 
 
 def expand(region, margin):
@@ -2360,7 +2552,10 @@ def scan_from_report(path):
                                "frame": point.get("frame"),
                                "score": event.get("max_score", 1.0),
                                "region": point["region"],
-                               "manual": event.get("source") == "manual"})
+                               "manual": event.get("source") == "manual",
+                               **{flag: True for flag in
+                                  ("bridged", "presumed", "from_text", "completed")
+                                  if point.get(flag)}})
     scan = dict(meta)
     scan["detections"] = detections
     scan["skipped"] = report.get("skipped", [])
@@ -2963,20 +3158,26 @@ def main():
             markers = [m for m in markers if m["kind"] != "face"]
         if not cfg["blur_plates"]:
             markers = [m for m in markers if m["kind"] != "plate"]
-        scan = scan_markers(video_path, cfg, markers)
+        if cfg.get("marker_mode", "follow") == "follow":
+            scan = follow_markers(video_path, cfg, markers)
+        else:
+            scan = scan_markers(video_path, cfg, markers)
     else:
         scan = detect_regions(video_path, cfg)
-    if spans:
-        recheck_spans(video_path, cfg, spans, scan)
-    if not args.from_report or spans:
-        # Rescue reads the whole scan, so it has to run after a recheck has put
-        # its frames in - otherwise a newly found plate cannot pull in the
-        # frames either side of it
-        rescue_confirmed(scan, cfg)
-    bridge_gaps(scan, cfg)
+    if "events" in scan:
+        events, unsupported = scan["events"], []   # one region per marker, as followed
+    else:
+        if spans:
+            recheck_spans(video_path, cfg, spans, scan)
+        if not args.from_report or spans:
+            # Rescue reads the whole scan, so it has to run after a recheck has put
+            # its frames in - otherwise a newly found plate cannot pull in the
+            # frames either side of it
+            rescue_confirmed(scan, cfg)
+        bridge_gaps(scan, cfg)
 
-    events = group_events(scan, cfg)
-    events, unsupported = drop_unsupported(events, scan, cfg)
+        events = group_events(scan, cfg)
+        events, unsupported = drop_unsupported(events, scan, cfg)
     scan["skipped"].extend(unsupported)
 
     excluded = set()

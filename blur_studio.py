@@ -63,6 +63,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QVBoxLayout, QWidget)
 
 import blur_privacy as bp
+import sam_follow
 
 HERE = Path(__file__).resolve().parent
 KIND_COLOUR = {"plate": QColor(80, 190, 255), "face": QColor(255, 170, 60)}
@@ -280,6 +281,10 @@ class Regions:
         merged = {int(point["frame"]): point
                   for point in (event.get("points") or [])}
         for point in points:
+            # A followed point never replaces a mark placed by hand
+            held = merged.get(int(point["frame"]))
+            if held is not None and held.get("mark") and not point.get("mark"):
+                continue
             merged[int(point["frame"])] = point
         ordered = [merged[frame] for frame in sorted(merged)]
 
@@ -739,6 +744,7 @@ class Snap(QThread):
                 self.failed.emit("Could not read that frame")
                 return
             height, width = frame.shape[:2]
+            sam = self.until_gone and self._sam_ready()
             if Snap.detectors is None and (self.box is None or self.until_gone):
                 self.note.emit("Loading detectors (first time only)...")
                 Snap.detectors = bp.load_detectors(self.cfg)
@@ -746,7 +752,9 @@ class Snap(QThread):
                 box = bp.clamp(list(self.box), width, height)
             else:
                 box = self._find(frame, width, height)
-            if self.until_gone:
+            if sam:
+                points = self._sam_follow(capture, frame, box, fps, total, width, height)
+            elif self.until_gone:
                 points = self._follow(capture, frame, box, fps, total, width, height)
             else:
                 self.note.emit("Following it through the shot...")
@@ -881,6 +889,76 @@ class Snap(QThread):
                 points.append({"t": round(nxt / fps, 3), "frame": nxt,
                                "region": [float(v) for v in region]})
                 index = nxt
+        return points
+
+    # -- following with SAM 2.1 ----------------------------------------------
+    sam = None
+
+    def _sam_ready(self):
+        """SAM follows unless the config says otherwise or it is not installed."""
+        if self.cfg.get("follower", "sam") != "sam":
+            return False
+        return Snap.sam is not None or (sam_follow.MODEL_DIR / "model.safetensors").exists()
+
+    def _sam_follow(self, capture, frame, box, fps, total, width, height):
+        """Follow the box both ways with SAM until the subject has gone.
+
+        The template follower drifted onto bodywork and road once a plate turned
+        blurry, and stopped where the detector lost it. SAM segments the object
+        itself on every frame, so one box holds a plate from a distant speck to
+        where it leaves the picture, as a single region.
+
+        SAM will also follow a patch of road for as long as the clip runs, so its
+        follow is kept only once the detector has confirmed the subject on some
+        frame of it; otherwise the template follower takes over, as before.
+        A plate keeps the clicked box's shape (see sam_follow.rigid).
+        """
+        if Snap.sam is None:
+            self.note.emit("Loading SAM 2.1 (first time only)...")
+            Snap.sam = sam_follow.SamFollower()
+        cfg = self.cfg
+        limit = int(round(float(cfg.get("follow_max_seconds", 30.0)) * fps))
+        patience = max(1, int(round(float(cfg.get("sam_patience_seconds", 0.5)) * fps)))
+        every = max(1, int(cfg.get("follow_detect_every", 2)))
+        net = self._net()
+        confirmed = net is not None and self._redetect(net, frame, box) is not None
+        shape = (box[2] - box[0]) / max(1.0, box[3] - box[1])
+        min_width = float(cfg.get("sam_min_plate_px", 16))
+        self.note.emit("Following it with SAM until it leaves the picture (Esc stops)...")
+        seen = {self.frame_index: [float(v) for v in box]}
+        for direction in (1, -1):
+            if self.isInterruptionRequested():
+                break
+
+            def frames():
+                yield self.frame_index, frame
+                for step, item in enumerate(self._frames(capture, direction, total, limit), 1):
+                    if self.isInterruptionRequested():
+                        return
+                    if step % 30 == 0:
+                        self.note.emit(f"Following it {'forwards' if direction == 1 else 'back'}"
+                                       f"... {step / fps:.1f}s so far (Esc stops)")
+                    yield item
+
+            for step, (index, image, region, _score) in enumerate(
+                    Snap.sam.follow(frames(), box, patience=patience)):
+                if index == self.frame_index:
+                    continue
+                if not confirmed and net is not None and step % every == 0:
+                    confirmed = self._redetect(net, image, region) is not None
+                if self.kind == "plate":
+                    region = sam_follow.rigid(region, shape, min_width)
+                seen[index] = bp.clamp(region, width, height)
+        if not confirmed and not self.isInterruptionRequested():
+            # Not a plate or face as far as the detector can tell: back to the
+            # template follower and its Follow-for leash
+            return self._follow(capture, frame, box, fps, total, width, height)
+        points = [{"t": round(index / fps, 3), "frame": index,
+                   "region": [float(v) for v in region]}
+                  for index, region in sorted(seen.items())]
+        for point in points:
+            if point["frame"] == self.frame_index:
+                point["mark"] = True
         return points
 
     # -- following until the subject has gone ------------------------------
@@ -1090,6 +1168,7 @@ class Studio(QMainWindow):
         self.cfg = bp.load_config(HERE / "project_config.json")["privacy"]
         self.job = None
         self.snapper = None
+        self.markers = []           # Resolve markers to step through
         self.selected = -1          # the region with handles, that drags
         self.selection = []         # every selected region, in list order
         self.pending_report = None
@@ -1266,6 +1345,11 @@ class Studio(QMainWindow):
         self._action(find, "Analyse at Resolve markers...", None, self.analyse_markers)
         self._action(find, "Analyse the next 15 seconds", "Ctrl+R", self.analyse_here)
         self._action(find, "Stop", None, self.stop_job)
+
+        marks = bar.addMenu("&Markers")
+        self._action(marks, "Load Resolve markers...", None, self.load_markers)
+        self._action(marks, "Next marker", "N", lambda: self.goto_marker(1))
+        self._action(marks, "Previous marker", "Shift+N", lambda: self.goto_marker(-1))
 
         out = bar.addMenu("&Render")
         self._action(out, "Render the whole video...", None, self.render_all)
@@ -1820,6 +1904,51 @@ class Studio(QMainWindow):
         self._start(["--video", self.video.path, "--dry-run", "--every-frame",
                      "--markers", csv_path, "--report", out],
                     "Analysing around the Resolve markers")
+
+    def load_markers(self):
+        """Read Resolve's marker export, to visit each marker in turn."""
+        if not self._needs_video():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Resolve markers", str(Path(self.video.path).parent), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            markers = bp.parse_resolve_markers(path, self.video.fps)
+        except Exception as error:
+            self.note(f"Could not read those markers: {error}")
+            return
+        total = self.video.count / self.video.fps
+        self.markers = [m for m in markers if 0 <= m["t"] < total]
+        late = len(markers) - len(self.markers)
+        self.note(f"{len(self.markers)} markers loaded - N goes to the next one, click the "
+                  f"plate or face there and SAM follows it"
+                  + (f" ({late} outside this video ignored)" if late else ""))
+
+    def goto_marker(self, direction):
+        """Jump to the next or previous marker and set plate or face from its colour."""
+        if not self.video or not self.markers:
+            self.note("Load Resolve markers first (Markers menu)")
+            return
+        here = self.video.index
+        frames = [int(round(m["t"] * self.video.fps)) for m in self.markers]
+        if direction > 0:
+            picks = [i for i, f in enumerate(frames) if f > here]
+            number = picks[0] if picks else None
+        else:
+            picks = [i for i, f in enumerate(frames) if f < here]
+            number = picks[-1] if picks else None
+        if number is None:
+            self.note("No more markers that way")
+            return
+        marker = self.markers[number]
+        self.timer.stop()
+        self.play_button.setText("Play")
+        self.kind.setCurrentText(marker["kind"])
+        self.selected, self.selection = -1, []   # a new box starts a new region
+        self.show_index(frames[number])
+        self.note(f"Marker {number + 1}/{len(self.markers)}: {marker['kind']} "
+                  f"({marker['name']}) - click it or draw a box")
 
     def analyse_here(self):
         """Detect in the next 15 seconds only - minutes instead of hours."""
