@@ -26,7 +26,9 @@ blur applied" and "what did it decide not to hide".
 
 import argparse
 import bisect
+import csv
 import json
+import math
 import os
 import subprocess
 import sys
@@ -1762,8 +1764,164 @@ def detect_regions(video_path, cfg):
     }
 
 
+MARKER_KINDS = {"yellow": "plate", "purple": "face"}
+
+
+def _timecode_frames(text, rate):
+    """'01:02:03:04' -> frames at a nominal `rate` (non-drop)."""
+    h, m, s, f = (int(p) for p in text.replace(";", ":").split(":"))
+    return ((h * 60 + m) * 60 + s) * rate + f
+
+
+def parse_resolve_markers(path, fps, timeline_start="01:00:00:00"):
+    """Markers from a DaVinci Resolve marker CSV, as [{t, kind, name}] in seconds.
+
+    Record In is the timeline position, so it matches the exported video once the
+    timeline's start timecode is taken off. Yellow marks a plate, purple a face;
+    other colours are reported and ignored.
+    """
+    rate = int(round(fps))
+    origin = _timecode_frames(timeline_start, rate)
+    markers, ignored = [], {}
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            colour = (row.get("Color") or "").strip().lower()
+            kind = MARKER_KINDS.get(colour)
+            if kind is None:
+                ignored[colour or "none"] = ignored.get(colour or "none", 0) + 1
+                continue
+            frame = _timecode_frames(row["Record In"], rate) - origin
+            markers.append({"t": round(frame / rate, 3), "kind": kind,
+                            "name": (row.get("Notes") or row.get("Name") or "").strip()})
+    if ignored:
+        print("   ignored markers: " + ", ".join(f"{n} {c}" for c, n in ignored.items()))
+    return sorted(markers, key=lambda m: m["t"])
+
+
+class _FrameReader:
+    """Random access that reads on over short gaps instead of seeking."""
+
+    def __init__(self, capture):
+        self.capture = capture
+        self.position = None
+
+    def read(self, index):
+        if self.position is None or not 0 <= index - self.position <= 30:
+            self.capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+        else:
+            for _ in range(index - self.position):
+                self.capture.grab()
+        ok, frame = self.capture.read()
+        self.position = index + 1 if ok else None
+        return frame if ok else None
+
+
+def scan_markers(video_path, cfg, markers):
+    """Scan only around markers that say a plate or face is on screen there.
+
+    From each marker the scan probes outward, both ways, every
+    `marker_probe_seconds`, until that kind has gone undetected for
+    `marker_patience_seconds` (never less than `marker_min_seconds`, never more
+    than `marker_max_seconds` either side). The span found is then read at the
+    normal sampling rate. Only the marker's kind is looked for, and presumed plate
+    zones do not extend a span, or any passing vehicle would.
+    """
+    face_detector, plate_net, context, text_detector = load_detectors(cfg)
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise RuntimeError("Cannot open " + str(video_path))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    reader = _FrameReader(capture)
+    interval = float(cfg.get("sample_interval", 0.5))
+    step = 1 if interval <= 0 else max(1, int(round(fps * interval)))
+    probe = max(1, int(round(fps * float(cfg.get("marker_probe_seconds", 0.5)))))
+    patience = int(round(fps * float(cfg.get("marker_patience_seconds", 2.0))))
+    least = int(round(fps * float(cfg.get("marker_min_seconds", 1.0))))
+    most = int(round(fps * float(cfg.get("marker_max_seconds", 30.0))))
+
+    late = [m for m in markers if not 0 <= m["t"] * fps < total]
+    if late:
+        raise SystemExit(f"{len(late)} marker(s) fall outside this {total / fps:.0f}s video "
+                         f"(first at {late[0]['t']:.1f}s) - is it the export of that "
+                         "timeline, and does the timeline start at --timeline-start?")
+    tuned = {"face": dict(cfg, presume_plate_zone=False), "plate": cfg}
+    detectors = {"face": (face_detector, None, context, None),
+                 "plate": (None, plate_net, context, text_detector)}
+    print(f"🎯 Scanning around {len(markers)} marker(s) in {Path(video_path).name} "
+          f"({sum(m['kind'] == 'plate' for m in markers)} plate, "
+          f"{sum(m['kind'] == 'face' for m in markers)} face)")
+
+    detections, skipped, done = [], [], {}
+    carried = {"face": {}, "plate": {}}
+    start_time = time.time()
+
+    def look(kind, index):
+        """Analyse one frame for one kind; True if that kind was really found."""
+        if index in done.setdefault(kind, {}):
+            return done[kind][index]
+        frame = reader.read(index)
+        if frame is None:
+            done[kind][index] = False
+            return False
+        before = len(detections)
+        analyse_frame(frame, index, fps, tuned[kind], detectors[kind], (width, height),
+                      detections, skipped, context=carried[kind])
+        found = any(d["kind"] == kind and not d.get("presumed")
+                    for d in detections[before:])
+        done[kind][index] = found
+        return found
+
+    for number, marker in enumerate(markers, 1):
+        kind, centre = marker["kind"], int(round(marker["t"] * fps))
+        reach = []
+        for direction in (-1, 1):
+            last_seen, offset = 0, 0
+            while offset < most:
+                offset += probe
+                index = centre + direction * offset
+                if not 0 <= index < total:
+                    break
+                if look(kind, index):
+                    last_seen = offset
+                elif offset - last_seen >= patience and offset >= least:
+                    break
+            reach.append(max(last_seen + probe, least))
+        first = max(0, centre - reach[0])
+        last = min(total - 1, centre + reach[1])
+        hits = sum(look(kind, i) for i in range(first, last + 1, step))
+        marker.update(start=round(first / fps, 3), end=round(last / fps, 3),
+                      found=hits > 0)
+        print(f"   marker {number}/{len(markers)} {kind} at {_timestamp(marker['t'])}: "
+              f"{_timestamp(first / fps)}-{_timestamp(last / fps)}, "
+              f"{'found' if hits else 'NOTHING FOUND'}")
+    capture.release()
+
+    analysed = sorted({i for frames in done.values() for i in frames})
+    missing = [m for m in markers if not m["found"]]
+    print(f"   ✓ Looked at {len(analysed)} of {total} frames "
+          f"({len(analysed) / max(1, total):.0%}) in {time.time() - start_time:.0f}s, "
+          f"found {len(detections)} regions")
+    if missing:
+        print(f"   ⚠️  nothing found at {len(missing)} marker(s), mark those by hand: "
+              + ", ".join(f"{_timestamp(m['t'])} {m['kind']}" for m in missing))
+    return {
+        "video": str(video_path), "width": width, "height": height, "fps": fps,
+        "frame_count": total, "sample_interval": step / fps,
+        "face_detector": face_detector["name"] if face_detector else "off",
+        "detections": detections, "skipped": skipped, "analysed": analysed,
+        "markers": markers,
+    }
+
+
 def _overlaps(a, b):
     return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _centre_gap(a, b):
+    return math.hypot((a[0] + a[2] - b[0] - b[2]) / 2, (a[1] + a[3] - b[1] - b[3]) / 2)
 
 
 def _union(a, b):
@@ -1786,6 +1944,11 @@ def rescue_confirmed(scan, cfg):
     if not cfg.get("rescue_confirmed", True):
         return 0
     window = float(cfg.get("rescue_window_seconds", 1.0))
+    # Plates link only to the next few samples: at every frame a 1s window let one
+    # plate pull in blobs 30x its size away, which chained across the frame
+    fps = float(scan.get("fps") or 30.0)
+    steps = int(cfg.get("rescue_max_gap_steps", 2))
+    max_gap = max(steps, int(round(steps * float(scan.get("sample_interval") or 0) * fps)))
     slack = float(cfg.get("rescue_overlap_slack", 0.6))
     # How far the subject is allowed to have moved, per frame of gap, as a
     # multiple of its own size. A car drawing alongside covers 250px in one frame
@@ -1819,6 +1982,8 @@ def rescue_confirmed(scan, cfg):
                 if abs(other["timestamp"] - item["timestamp"]) > window:
                     continue
                 gap = abs((other.get("frame") or 0) - (item.get("frame") or 0)) or 1
+                if gap > max_gap and item["kind"] == "plate":
+                    continue
                 reach = slack + motion * gap
                 grown = [region[0] - width * reach, region[1] - height * reach,
                          region[2] + width * reach, region[3] + height * reach]
@@ -1944,17 +2109,25 @@ def group_events(scan, cfg):
     renderer interpolates between the points instead.
     """
     hold = float(cfg.get("hold_seconds", max(0.2, scan["sample_interval"] * 1.5)))
+    # A 14px plate jitters more than its own width between frames, so strict
+    # overlap split one plate into dozens of tracks
+    slack = float(cfg.get("link_slack", 0.5))
     tracks = []
     for det in sorted(scan["detections"], key=lambda d: (d["kind"], d["timestamp"])):
-        match = None
+        match, best = None, None
         for track in reversed(tracks):
             if track["kind"] != det["kind"]:
                 continue
             if det["timestamp"] - track["end"] > hold:
                 continue
-            if _overlaps(track["points"][-1]["region"], det["region"]):
-                match = track
-                break
+            last = track["points"][-1]
+            if last["t"] == det["timestamp"]:
+                continue  # one region per track per frame
+            if not _overlaps(expand(last["region"], slack), det["region"]):
+                continue
+            gap = _centre_gap(last["region"], det["region"])
+            if best is None or gap < best:
+                match, best = track, gap
         point = {"t": det["timestamp"], "frame": det.get("frame"),
                  "region": list(det["region"])}
         if det.get("bridged"):
@@ -2729,6 +2902,12 @@ def main():
     parser.add_argument("--exclude", default=None, metavar="LIST",
                         help="Comma-separated contact-sheet indices to drop, for "
                              "false positives spotted during review")
+    parser.add_argument("--markers", default=None, metavar="CSV",
+                        help="DaVinci Resolve marker export: scan only around the "
+                             "markers (yellow = plate, purple = face), skipping the rest")
+    parser.add_argument("--timeline-start", default="01:00:00:00", metavar="TC",
+                        help="Start timecode of the Resolve timeline the markers "
+                             "came from (default 01:00:00:00)")
     parser.add_argument("--fast", action="store_true",
                         help="Trade recall for speed: no crop passes, coarser tiling, "
                              "sparser sampling (~4x quicker, misses distant plates)")
@@ -2768,10 +2947,23 @@ def main():
     # anything a person put there by hand, so editing regions and patching them
     # back in needs a way to say "rebuild these, do not look again".
     keep_spans = parse_timespans(args.patch_spans) if args.patch_spans else None
+    if args.markers and args.from_report:
+        raise SystemExit("--markers starts a new scan; it cannot be combined with "
+                         "--from-report")
     if args.from_report:
         previous, scan = scan_from_report(args.from_report)
         print(f"♻️  Reusing detections from {args.from_report} "
               f"({len(scan['detections'])} detections, no re-scan)")
+    elif args.markers:
+        capture = cv2.VideoCapture(str(video_path))
+        fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+        capture.release()
+        markers = parse_resolve_markers(args.markers, fps, args.timeline_start)
+        if not cfg["blur_faces"]:
+            markers = [m for m in markers if m["kind"] != "face"]
+        if not cfg["blur_plates"]:
+            markers = [m for m in markers if m["kind"] != "plate"]
+        scan = scan_markers(video_path, cfg, markers)
     else:
         scan = detect_regions(video_path, cfg)
     if spans:
@@ -2818,6 +3010,7 @@ def main():
                  if k in scan},
         "analysed": _as_ranges(scan.get("analysed") or []),
         "contact_sheet": str(sheet_path) if sheet_path else None,
+        **({"markers": scan["markers"]} if scan.get("markers") is not None else {}),
         "skipped": scan["skipped"],
         "summary": {
             "face_regions": sum(1 for e in events if e["kind"] == "face"),

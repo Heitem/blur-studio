@@ -1263,6 +1263,7 @@ class Studio(QMainWindow):
 
         find = bar.addMenu("&Detect")
         self._action(find, "Analyse whole video", None, self.analyse_all)
+        self._action(find, "Analyse at Resolve markers...", None, self.analyse_markers)
         self._action(find, "Analyse the next 15 seconds", "Ctrl+R", self.analyse_here)
         self._action(find, "Stop", None, self.stop_job)
 
@@ -1798,6 +1799,27 @@ class Studio(QMainWindow):
         self.pending_report = out
         self._start(["--video", self.video.path, "--dry-run", "--every-frame",
                      "--report", out], "Analysing the whole video")
+
+    def analyse_markers(self):
+        """Detect only around markers exported from DaVinci Resolve."""
+        if self._needs_video():
+            return
+        csv_path, _ = QFileDialog.getOpenFileName(
+            self, "Resolve marker export (yellow = plate, purple = face)",
+            str(Path(self.video.path).parent), "Marker CSV (*.csv)")
+        if not csv_path:
+            return
+        out = str(Path(self.video.path).with_name(
+            f"blur_report_{Path(self.video.path).stem}.json"))
+        if Path(out).exists() and QMessageBox.question(
+                self, "Analyse at markers",
+                f"{Path(out).name} already exists and will be replaced, hand-placed "
+                "regions included.\n\nReplace it?") != QMessageBox.Yes:
+            return
+        self.pending_report = out
+        self._start(["--video", self.video.path, "--dry-run", "--every-frame",
+                     "--markers", csv_path, "--report", out],
+                    "Analysing around the Resolve markers")
 
     def analyse_here(self):
         """Detect in the next 15 seconds only - minutes instead of hours."""
