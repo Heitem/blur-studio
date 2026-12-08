@@ -1907,7 +1907,7 @@ class Studio(QMainWindow):
 
     def load_markers(self):
         """Read Resolve's marker export, to visit each marker in turn."""
-        if not self._needs_video():
+        if self._needs_video():
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "Resolve markers", str(Path(self.video.path).parent), "CSV (*.csv)")
