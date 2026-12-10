@@ -980,6 +980,27 @@ its only reference to the thread - sometimes before `run()` had returned. The wi
 now waits for the thread to exit first (it is already on its way out, so this takes
 microseconds), and closing the window waits for a running mark or job.
 
+**Stepping back is instant.** The footage has a keyframe every 8.3 s, so a seek
+decodes 125 frames on average before it can show one: 350 ms on the CPU, which every
+Left arrow, marker jump and click on the timeline used to cost. The window's reader
+now decodes on the GPU (d3d11 through OpenCV, falling back to the CPU) and keeps
+the last 400 MB of frames. Measured on the 2560x1314 HEVC footage:
+
+| move | before | now |
+|---|---|---|
+| one frame back | 269 ms | 12 ms |
+| one second forward | 351 ms | 37 ms |
+| any other jump | 347 ms | 171 ms |
+| one frame forward, playing | 3.7 ms | 5.2 ms |
+
+Stepping back past the kept frames decodes the 30 before, so the next 29 steps are
+kept too, and moves up to two seconds ahead skip frames with `grab()` instead of
+seeking. Only the window decodes on the GPU. Its frames differ from the CPU's by
+under one level in 255, invisible but enough to move a detector score, so the scan,
+the follows and the render stay on the CPU. Played straight through, the CPU is
+faster anyway (260 fps against 187), and over a SAM follow decoding is 3-11% of the
+time against 117 ms per frame for SAM itself.
+
 **Tests** live in `tests/`, one script per area, each runnable on its own:
 
 ```
