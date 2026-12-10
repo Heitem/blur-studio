@@ -1,0 +1,27 @@
+# torch 2.14 needs setuptools >= 77.0.3
+setuptools>=77.0.3
+
+numpy
+opencv-python
+pillow
+
+# PyTorch with CUDA 13.0, matching onnxruntime-gpu below: it loads the CUDA and
+# cuDNN DLLs torch ships. Pinned with the +cu130 label because PyPI's Windows
+# wheels are CPU-only and numbered higher, so pip would otherwise pick them.
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.14.1+cu130
+torchvision==0.29.1+cu130
+onnxruntime-gpu==1.31.1
+
+# SAM 2.1 video tracking
+transformers>=5.0
+huggingface_hub
+
+PySide6>=6.5   # Blur Studio
+
+# Training a plate model on hand-placed boxes (train_plates.py). Installed here
+# rather than on demand: ultralytics would otherwise pip-install mid-run, and a
+# CPU onnxruntime landing on top of onnxruntime-gpu overwrites its files
+ultralytics
+onnx
+onnxslim

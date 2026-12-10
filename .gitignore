@@ -1,0 +1,22 @@
+# Footage, renders and reports belong beside the videos, not in the checkout
+*.mp4
+*.mov
+*.mkv
+*.csv
+*.log
+
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+
+# Model weights (see README for where each comes from)
+/models/
+
+# Clips and reports the tests make
+/tests/.work/
+
+# Training crops cut from your footage, and the runs trained on them
+/training/
