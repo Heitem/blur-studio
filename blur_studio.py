@@ -13,6 +13,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -61,7 +62,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton, QSlider,
-                               QVBoxLayout, QWidget)
+                               QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 import blur_privacy as bp
 import sam_follow
@@ -1217,7 +1218,10 @@ class Studio(QMainWindow):
         self.report_path = None
         self.cfg = bp.load_config(HERE / "project_config.json")["privacy"]
         self.job = None
+        self.job_started = 0.0
+        self.tray = None            # made with the first job or mark, to notify
         self.snapper = None
+        self.snap_stopped = False
         self.markers = []           # Resolve markers to step through
         self.selected = -1          # the region with handles, that drags
         self.selection = []         # every selected region, in list order
@@ -1603,6 +1607,8 @@ class Studio(QMainWindow):
         self.play_button.setText("Play")
         self.note("Following the box through the shot..." if box is not None
                   else "Looking for a plate where you clicked...")
+        self._show_tray()
+        self.snap_stopped = False
         self.snapper = Snap(self.video.path, self.video.index, (x, y),
                             self.kind.currentText(), self.cfg, self.hold.value(),
                             box=box, until_gone=self.until_gone.isChecked())
@@ -1614,12 +1620,15 @@ class Studio(QMainWindow):
     def stop_follow(self):
         """Cut a long follow short, keeping what has been followed so far."""
         if self.snapper:
+            self.snap_stopped = True
             self.snapper.requestInterruption()
             self.note("Stopping - keeping what was followed so far...")
 
     def snap_failed(self, message):
         self._retire("snapper")
         self.note(f"Could not add that: {message}")
+        if not self.snap_stopped:
+            self.notify("Could not add the region", message, failed=True)
 
     def snapped(self, event):
         self._retire("snapper")
@@ -1629,6 +1638,7 @@ class Studio(QMainWindow):
             self.note(f"Added a {event['kind']} blur over {event['duration']:.1f}s "
                       f"({event['count']} frames) - mark it again further on to "
                       f"carry it, Del to remove")
+            title = f"{event['kind'].capitalize()} region added"
         else:
             self.selected = self.regions.merge_into(into, event["points"],
                                                     self.video.fps)
@@ -1636,9 +1646,14 @@ class Studio(QMainWindow):
             self.note(f"Carried the region on to {timecode(grown['end'])} - "
                       f"{self.regions.keyframes(self.selected)} marks, "
                       f"{grown['count']} frames covered")
+            title = f"{grown['kind'].capitalize()} region extended"
         self.selection = [self.selected]
         self.refresh_list()
         self.redraw()
+        if not self.snap_stopped:
+            region = self.regions.events[self.selected]
+            self.notify(title, f"{timecode(region['start'])} to "
+                               f"{timecode(region['end'])}, {region['count']} frames")
 
     def _extendable(self):
         """The hand-made region a new mark should join, if there is one.
@@ -1888,6 +1903,8 @@ class Studio(QMainWindow):
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.note(f"{label}...")
+        self._show_tray()
+        self.job_started = time.monotonic()
         self.job = Command(arguments)
         self.job.line.connect(self._job_line)
         self.job.ended.connect(lambda code: self._job_done(code, label))
@@ -1897,14 +1914,42 @@ class Studio(QMainWindow):
         if text.strip():
             self.note(text.strip())
 
+    def _show_tray(self):
+        """Windows only shows a notification for an icon that is in the tray."""
+        if self.tray is None and QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(
+                self.style().standardIcon(QStyle.SP_MediaPlay), self)
+            self.tray.setToolTip("Blur Studio")
+            self.tray.activated.connect(lambda _reason: self._come_forward())
+            self.tray.messageClicked.connect(self._come_forward)
+            self.tray.show()
+
+    def _come_forward(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+
+    def notify(self, title, text, failed=False):
+        if self.tray:
+            self.tray.showMessage(title, text, QSystemTrayIcon.Critical if failed
+                                  else QSystemTrayIcon.Information)
+
     def _job_done(self, code, label):
+        stopped = self.job is not None and self.job.stopping
+        last_line = self.log.text()
         self._retire("job")
         self.progress.setVisible(False)
+        name = Path(self.video.path).name if self.video else ""
+        minutes, seconds = divmod(int(time.monotonic() - self.job_started), 60)
         if code == 0:
             self.note(f"{label} finished")
             if self.pending_report and Path(self.pending_report).exists():
                 self._read_report(Path(self.pending_report))
+            self.notify(f"{label} finished", f"{name}\nTook {minutes} min {seconds} s")
+        elif stopped:
+            self.note(f"{label} stopped")
         else:
+            self.notify(f"{label} failed", f"{name}\n{last_line}", failed=True)
             self.note(f"{label} failed (exit {code}) - the last line above says why")
         self.pending_report = None
 
@@ -2069,6 +2114,8 @@ class Studio(QMainWindow):
             self.snapper.wait()
         if self.video:
             self.video.release()
+        if self.tray:
+            self.tray.hide()
         event.accept()
 
 

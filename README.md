@@ -980,6 +980,11 @@ its only reference to the thread - sometimes before `run()` had returned. The wi
 now waits for the thread to exit first (it is already on its way out, so this takes
 microseconds), and closing the window waits for a running mark or job.
 
+**A Windows notification says when a job ends.** Analysing, rendering and patching all
+send one, with the video's name and how long it took, or the last line printed if it
+failed. Adding a region sends one too, once the follow is done, with the time it covers.
+Clicking it brings the window forward. Whatever you stop yourself stays quiet.
+
 **Stepping back is instant.** The footage has a keyframe every 8.3 s, so a seek
 decodes 125 frames on average before it can show one: 350 ms on the CPU, which every
 Left arrow, marker jump and click on the timeline used to cost. The window's reader
