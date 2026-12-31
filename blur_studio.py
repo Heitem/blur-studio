@@ -70,6 +70,7 @@ import blur_privacy as bp
 import model_store
 import sam_follow
 import studio_theme as theme
+from studio_marks import MARK_MODE, Marking
 from studio_models import ModelsDialog
 from studio_titlebar import TitleBar
 from studio_widgets import (ElidedLabel, PlayButton, RegionDelegate, Segmented, Timeline,
@@ -590,6 +591,9 @@ class Canvas(QWidget):
         self.selected = -1              # the one with handles, that drags
         self.marked = set()             # everything selected, including that one
         self.adding = False
+        self.pins = []                  # (x, y, kind, box, strength) of marks near here
+        self.index = 0                  # the frame on show, and the one pressed on
+        self.pressed_index = None
         # What the renderer will actually paint is the box plus a margin, and a
         # box that looks right here but blurs wider there is exactly the kind of
         # surprise this window exists to remove
@@ -675,9 +679,32 @@ class Canvas(QWidget):
                                             self.HANDLE, self.HANDLE))
                 painter.setBrush(Qt.NoBrush)
 
+        self._paint_pins(painter)
+
         if self._drag and self._drag[0] == "new":
             painter.setPen(QPen(MANUAL_COLOUR, 2, Qt.DotLine))
             painter.drawRect(QRectF(self._drag[1], self._drag[2]).normalized())
+
+    def _paint_pins(self, painter):
+        painter.setRenderHint(QPainter.Antialiasing)
+        for x, y, kind, box, strength in self.pins:
+            colour = QColor(theme.KINDS.get(kind, QColor(255, 255, 255)))
+            colour.setAlphaF(strength)
+            if box:
+                painter.setPen(QPen(colour, 2, Qt.DotLine))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRect(self.to_view(box))
+            spot = self.to_view([x, y, x, y]).topLeft()
+            painter.setPen(QPen(QColor(0, 0, 0, int(200 * strength)), 4))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(spot, 9, 9)
+            painter.setPen(QPen(colour, 2))
+            painter.drawEllipse(spot, 9, 9)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(colour)
+            painter.drawEllipse(spot, 2.5, 2.5)
+        painter.setBrush(Qt.NoBrush)
+        painter.setRenderHint(QPainter.Antialiasing, False)
 
     def _paint_empty(self, painter):
         middle = self.rect().center()
@@ -702,6 +729,7 @@ class Canvas(QWidget):
         if not self.pixmap or event.button() != Qt.LeftButton:
             return
         self._press = event.position()
+        self.pressed_index = self.index      # playback may move on before release
         if self.adding:
             self._drag = ("new", event.position(), event.position())
             return
@@ -824,6 +852,7 @@ class Snap(QThread):
         self.hold = float(hold)
         self.box = box          # given when the box was drawn, not clicked
         self.until_gone = until_gone
+        self.guessed = False    # nothing was detected at the click
 
     def run(self):
         try:
@@ -905,6 +934,7 @@ class Snap(QThread):
                 self.note.emit("No detection there - snapped to the text on it")
                 return box
 
+        self.guessed = True
         self.note.emit("Nothing found there - placed a box you can resize")
         half_w = max(24.0, width * 0.022)
         return [cx - half_w, cy - half_w / 2.6, cx + half_w, cy + half_w / 2.6]
@@ -1249,7 +1279,7 @@ def _iou(a, b):
                       - overlap)
 
 
-class Studio(QMainWindow):
+class Studio(Marking, QMainWindow):
     def __init__(self):
         super().__init__()
         theme.apply(QApplication.instance())
@@ -1265,6 +1295,7 @@ class Studio(QMainWindow):
         self.snapper = None
         self.snap_stopped = False
         self.models_window = None
+        self._init_marks()          # placed here by clicking, to track together
         self.markers = []           # Resolve markers to step through
         self.selected = -1          # the region with handles, that drags
         self.selection = []         # every selected region, in list order
@@ -1273,7 +1304,7 @@ class Studio(QMainWindow):
         self.canvas = Canvas()
         self.canvas.auto_margin = float(self.cfg.get("region_margin", 0.05))
         self.canvas.manual_margin = float(self.cfg.get("manual_region_margin", 0.0))
-        self.canvas.snapRequested.connect(self.snap_at)
+        self.canvas.snapRequested.connect(self.canvas_clicked)
         self.canvas.boxDrawn.connect(self.box_drawn)
         self.canvas.picked.connect(self.pick)
         self.canvas.boxMoved.connect(self.box_moved)
@@ -1308,10 +1339,13 @@ class Studio(QMainWindow):
 
         self.mode = Segmented([
             ("select", "Select", "select", "Select, move and resize regions  (A)"),
-            ("add", "Add blur", "add", "Click a plate or face, or draw a box round it  (A)")])
+            ("add", "Add blur", "add", "Click a plate or face, or draw a box round it, and "
+             "follow it at once  (A)"),
+            ("mark", "Mark", "mark", "Click every plate and face, even while playing, then "
+             "track them all  (M)")])
         self.mode.currentIndexChanged.connect(self._mode_changed)
-        self.kind = Segmented([("plate", "Plate", None, "New regions are plates"),
-                               ("face", "Face", None, "New regions are faces")])
+        self.kind = Segmented([("plate", "Plate", None, "Marks and new regions are plates  (1)"),
+                               ("face", "Face", None, "Marks and new regions are faces  (2)")])
         self.hold = QDoubleSpinBox()
         self.hold.setRange(0.1, 10.0)
         self.hold.setValue(1.0)
@@ -1324,6 +1358,9 @@ class Studio(QMainWindow):
             "detector re-finding it as it goes.\nOne the detector cannot see is "
             "followed for the time on the left instead. Esc stops a follow early.")
 
+        self.track_button = tool_button("Track", "track", "Follow every mark and blur it  "
+                                        "(Ctrl+T)", self.start_tracking)
+        self.track_button.setEnabled(False)
         self.undo_button = tool_button("Undo", "undo", "Undo the last change  (Ctrl+Z)",
                                        self.undo, "flat", icon_only=True)
         self.redo_button = tool_button("Redo", "redo", "Redo what was undone  (Ctrl+Y)",
@@ -1399,13 +1436,15 @@ class Studio(QMainWindow):
         hold_label.setObjectName("dim")
         for widget in (
                 self.panel_button,
-                tool_button("Open", "open", "Open a video  (Ctrl+O)", self.open_video, "flat"),
+                tool_button("Open", "open", "Open a video  (Ctrl+O)", self.open_video, "flat",
+                            icon_only=True),
                 tool_button("Save", "save", "Save the report  (Ctrl+S)", self.save_report,
-                            "flat"),
+                            "flat", icon_only=True),
                 divider(), self.undo_button, self.redo_button, divider(),
                 self.mode, self.kind, hold_label, self.hold, self.until_gone):
             row.addWidget(widget)
         row.addStretch(1)
+        row.addWidget(self.track_button)
         row.addWidget(tool_button("Analyse", "detect", "Find plates and faces in the "
                                   "whole video", self.analyse_all))
         row.addWidget(tool_button("Render", "render", "Render the whole video with its "
@@ -1505,8 +1544,9 @@ class Studio(QMainWindow):
             self.title_bar.update_state()
 
     def _mode_changed(self, index):
-        self.canvas.adding = index == 1
-        self.canvas.setCursor(Qt.CrossCursor if index == 1 else Qt.ArrowCursor)
+        self.canvas.adding = index > 0
+        self.canvas.setCursor(Qt.CrossCursor if index > 0 else Qt.ArrowCursor)
+        self._update_history_buttons()
 
     def _build_actions(self):
         bar = self.title_bar.menus
@@ -1537,6 +1577,10 @@ class Studio(QMainWindow):
         self._action(find, "Models...", None, self.show_models)
 
         marks = bar.addMenu("&Markers")
+        self._action(marks, "Mark plates and faces", "M", self.toggle_marking)
+        self._action(marks, "Track all marks", "Ctrl+T", self.start_tracking)
+        self._action(marks, "Clear marks...", None, self.clear_marks)
+        marks.addSeparator()
         self._action(marks, "Load Resolve markers...", None, self.load_markers)
         self._action(marks, "Next marker", "N", lambda: self.goto_marker(1))
         self._action(marks, "Previous marker", "Shift+N", lambda: self.goto_marker(-1))
@@ -1556,6 +1600,8 @@ class Studio(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop_follow)
         QShortcut(QKeySequence("["), self, lambda: self.move_edge("start"))
         QShortcut(QKeySequence("]"), self, lambda: self.move_edge("end"))
+        QShortcut(QKeySequence("1"), self, lambda: self.kind.setCurrentText("plate"))
+        QShortcut(QKeySequence("2"), self, lambda: self.kind.setCurrentText("face"))
         QShortcut(QKeySequence("A"), self, lambda: self.mode.setCurrentIndex(
             0 if self.mode.currentIndex() else 1))
 
@@ -1575,6 +1621,9 @@ class Studio(QMainWindow):
         if not path:
             return
         self.timer.stop()
+        self.stop_tracking(quiet=True)
+        self.progress.setVisible(self.job is not None)
+        self.stop_button.setVisible(self.job is not None)
         if self.video:
             self.video.release()
         try:
@@ -1584,6 +1633,7 @@ class Studio(QMainWindow):
             return
         self.regions.blank(self.video)
         self.markers = []
+        self._load_marks()
         self.report_path = None
         self.selection, self.selected = [], -1
         self.slider.setEnabled(True)
@@ -1689,7 +1739,7 @@ class Studio(QMainWindow):
                   self.regions.events[index].get("source", "auto"), box)
                  for index, box in self.regions.at(moment)]
         self.canvas.show_boxes(boxes, self.selected, self.selection)
-        self.slider.show_regions(self.regions.events, self.selection, self.markers,
+        self.slider.show_regions(self.regions.events, self.selection, self.show_marks(),
                                  self.video.fps)
 
     def slider_moved(self, value):
@@ -1763,9 +1813,21 @@ class Studio(QMainWindow):
         self.snapper.failed.connect(self.snap_failed)
         self.snapper.start()
 
+    def _mark_worker(self, mark):
+        return Snap(self.video.path, mark["frame"], (mark["x"], mark["y"]), mark["kind"],
+                    self.cfg, self.hold.value(), box=mark["box"], until_gone=True)
+
+    def _timecode(self, seconds):
+        return timecode(seconds)
+
+    def toggle_marking(self):
+        self.mode.setCurrentIndex(0 if self.mode.currentIndex() == MARK_MODE else MARK_MODE)
+
     def stop_follow(self):
         """Cut a long follow short, keeping what has been followed so far."""
-        if self.snapper:
+        if self.tracking:
+            self.stop_tracking()
+        elif self.snapper:
             self.snap_stopped = True
             self.snapper.requestInterruption()
             self.note("Stopping - keeping what was followed so far...")
@@ -1836,8 +1898,11 @@ class Studio(QMainWindow):
         """
         if not self.video:
             return
-        self.snap_at(rect.center().x(), rect.center().y(),
-                     box=[rect.left(), rect.top(), rect.right(), rect.bottom()])
+        box = [rect.left(), rect.top(), rect.right(), rect.bottom()]
+        if self.mode.currentIndex() == MARK_MODE:
+            self.add_mark(rect.center().x(), rect.center().y(), self._pressed_frame(), box)
+        else:
+            self.snap_at(rect.center().x(), rect.center().y(), box=box)
 
     def pick(self, index, additive=False):
         if additive and index >= 0:
@@ -1876,6 +1941,10 @@ class Studio(QMainWindow):
         self.redraw()
 
     def undo(self):
+        waiting = self.pending() if self.mode.currentIndex() == MARK_MODE else []
+        if waiting:                  # while marking, undo takes back the last mark
+            self.remove_mark(waiting[-1])
+            return
         self._step_history(self.regions.undo, "Undid")
 
     def redo(self):
@@ -1901,7 +1970,8 @@ class Studio(QMainWindow):
         self.note(f"{word}: {label}")
 
     def _update_history_buttons(self):
-        undo, redo = self.regions.can_undo(), self.regions.can_redo()
+        marking = self.mode.currentIndex() == MARK_MODE and bool(self._waiting)
+        undo, redo = self.regions.can_undo() or marking, self.regions.can_redo()
         self.undo_button.setEnabled(undo)
         self.redo_button.setEnabled(redo)
         # The menu is built after the widgets, so this can run before it exists
@@ -2069,7 +2139,7 @@ class Studio(QMainWindow):
         setattr(self, name, None)
 
     def _start(self, arguments, label):
-        if self.job:
+        if self.job or self.tracking:
             QMessageBox.information(self, "Blur Studio",
                                     "Something is already running.")
             return
@@ -2137,7 +2207,9 @@ class Studio(QMainWindow):
         self.pending_report = None
 
     def stop_job(self):
-        if self.job:
+        if self.tracking:
+            self.stop_tracking()
+        elif self.job:
             self.job.stop()
             self.note("Stopping...")
 
@@ -2206,11 +2278,12 @@ class Studio(QMainWindow):
 
     def goto_marker(self, direction):
         """Jump to the next or previous marker and set plate or face from its colour."""
-        if not self.video or not self.markers:
-            self.note("Load Resolve markers first (Markers menu)")
+        stops = sorted(self.markers + self.marks, key=lambda m: m["t"])
+        if not self.video or not stops:
+            self.note("No marks yet - pick Mark (M) and click plates and faces")
             return
         here = self.video.index
-        frames = [int(round(m["t"] * self.video.fps)) for m in self.markers]
+        frames = [int(round(m["t"] * self.video.fps)) for m in stops]
         if direction > 0:
             picks = [i for i, f in enumerate(frames) if f > here]
             number = picks[0] if picks else None
@@ -2220,14 +2293,15 @@ class Studio(QMainWindow):
         if number is None:
             self.note("No more markers that way")
             return
-        marker = self.markers[number]
+        marker = stops[number]
         self.timer.stop()
         self.play_button.setText("Play")
         self.kind.setCurrentText(marker["kind"])
         self.selected, self.selection = -1, []   # a new box starts a new region
         self.show_index(frames[number])
-        self.note(f"Marker {number + 1}/{len(self.markers)}: {marker['kind']} "
-                  f"({marker['name']}) - click it or draw a box")
+        advice = (f" ({marker['name']}) - click it or draw a box" if "name" in marker
+                  else " - tracked" if self._is_done(marker) else " - to track")
+        self.note(f"Mark {number + 1}/{len(stops)}: {marker['kind']}{advice}")
 
     def analyse_here(self):
         """Detect in the next 15 seconds only - minutes instead of hours."""
@@ -2289,6 +2363,7 @@ class Studio(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.stop_tracking(quiet=True)
         if self.models_window:
             self.models_window.shut_down()
         if self.job:

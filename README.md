@@ -7,6 +7,7 @@ correct every blur by hand before rendering.
 - `blur_studio.py` - the window for reviewing, correcting and rendering (`blur_studio.bat`)
 - `studio_theme.py`, `studio_widgets.py`, `studio_titlebar.py` - the window's colours, icons,
   timeline, region list and title bar
+- `studio_marks.py` - marking by clicking, and tracking all marks
 - `sam_follow.py` - follows one plate or face through its whole pass with SAM 2.1
 - `train_plates.py` - trains and evaluates a plate model on your own hand-placed boxes
 
@@ -34,6 +35,22 @@ file is pinned to one version and checked before use (`model_store.py`).
 | `models/sam2.1-hiera-large/` | following a plate or face | [facebook/sam2.1-hiera-large](https://huggingface.co/facebook/sam2.1-hiera-large) |
 | `models/text_detection_en_ppocrv3_2023may.onnx` | plate text fallback | [opencv/text_detection_ppocr](https://huggingface.co/opencv/text_detection_ppocr) |
 | Faster R-CNN, in torch's own cache | cars and people | torchvision |
+
+## Marking plates and faces, then tracking them all
+
+1. Open a video and press **M** (or **Mark** in the toolbar).
+2. Click each plate or face once, or draw a box round it. **1** marks plates, **2**
+   faces. Marking is instant and works while the video plays. Click a mark again, or
+   Ctrl+Z, to take it away; **N** and **Shift+N** step through them.
+3. Press **Track** (Ctrl+T). Each mark is snapped to the detected plate or face and
+   followed by SAM both ways until it leaves the picture, one after another, in the
+   background. More marks can be placed meanwhile and join in. Esc or Stop ends it, and
+   what is left can be tracked later.
+
+A subject marked twice is followed once, and one that is already blurred is skipped. At
+the end it lists the marks to check: those that failed, and those where nothing was
+detected under the click. The marks are kept in `blur_marks_<video>.json` beside the
+video, the regions in the report once saved (Ctrl+S).
 
 ## Working from DaVinci Resolve markers
 

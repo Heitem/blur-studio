@@ -177,7 +177,10 @@ class Timeline(QSlider):
         painter.setPen(Qt.NoPen)
         for marker in self.markers:
             x = self._x(marker["t"] * self.fps)
-            painter.setBrush(theme.KINDS.get(marker["kind"], QColor(theme.TEXT)))
+            colour = QColor(theme.KINDS.get(marker["kind"], QColor(theme.TEXT)))
+            if marker.get("done"):
+                colour.setAlpha(80)
+            painter.setBrush(colour)
             painter.drawPolygon(QPolygonF([QPointF(x - 4, self.RULER - 6),
                                            QPointF(x + 4, self.RULER - 6),
                                            QPointF(x, self.RULER + 1)]))

@@ -37,6 +37,8 @@ ICONS = {
     "detect": '<circle cx="11" cy="11" r="6"/><path d="M15.500 15.500L21 21"/>',
     "render": '<path d="M3 5h18v14H3zM8 5v14M16 5v14M3 12h5M16 12h5"/>',
     "delete": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>',
+    "mark": '<path d="M12 21s-7-6.500-7-11a7 7 0 0 1 14 0c0 4.500-7 11-7 11z"/><circle cx="12" cy="10" r="2.500"/>',
+    "track": '<path d="M3 17l5-5 4 3 8-9M15 6h5v5"/>',
     "panel": '<path d="M3 4h18v16H3zM9 4v16"/>',
     "minimise": '<path d="M6 12h12"/>',
     "maximise": '<path d="M6 6h12v12H6z"/>',
