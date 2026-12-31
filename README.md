@@ -23,16 +23,17 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-Model weights go in `models/` (gitignored):
+Then start Blur Studio and open **Detect > Models...**, which downloads whatever is
+missing (about 1.4 GB in all). A stopped download carries on where it was, and every
+file is pinned to one version and checked before use (`model_store.py`).
 
 | File | Used for | Source |
 |------|----------|--------|
-| `license_plate_yolo11x.onnx` | plates | `license-plate-finetune-v1x.onnx` from [morsetechlab/yolov11-license-plate-detection](https://huggingface.co/morsetechlab/yolov11-license-plate-detection) |
-| `face_yolo11l.onnx` | faces | `yolov11l-face/model.onnx` from [deepghs/yolo-face](https://huggingface.co/deepghs/yolo-face) |
-| `text_detection_en_ppocrv3_2023may.onnx` | plate text fallback | [opencv_zoo](https://github.com/opencv/opencv_zoo) |
-| `sam2.1-hiera-large/` | following a plate or face | [facebook/sam2.1-hiera-large](https://huggingface.co/facebook/sam2.1-hiera-large) (`config.json`, `model.safetensors`, `*_config.json`) |
-
-The car and person model (Faster R-CNN) is downloaded by torchvision on first use.
+| `models/license_plate_yolo11x.onnx` | plates | [morsetechlab/yolov11-license-plate-detection](https://huggingface.co/morsetechlab/yolov11-license-plate-detection) |
+| `models/face_yolo11l.onnx` | faces | [deepghs/yolo-face](https://huggingface.co/deepghs/yolo-face) |
+| `models/sam2.1-hiera-large/` | following a plate or face | [facebook/sam2.1-hiera-large](https://huggingface.co/facebook/sam2.1-hiera-large) |
+| `models/text_detection_en_ppocrv3_2023may.onnx` | plate text fallback | [opencv/text_detection_ppocr](https://huggingface.co/opencv/text_detection_ppocr) |
+| Faster R-CNN, in torch's own cache | cars and people | torchvision |
 
 ## Working from DaVinci Resolve markers
 
@@ -105,8 +106,8 @@ confidence - what differs is how they fail:
 Same recall, but one detector's mistakes are removable and the other's are not.
 Set `face_detector` to `yunet` to go back.
 
-Both live in `models/`, which is gitignored - the tool prints where to fetch them if
-they are missing.
+Both live in `models/`, which is gitignored; Blur Studio downloads them (Detect >
+Models...).
 
 Plates are detected on **overlapping tiles** of the frame. A plate is a small
 object, and shrinking a 4K frame to the detector's 640px input leaves too little of

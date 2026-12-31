@@ -67,8 +67,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QVBoxLayout, QWidget)
 
 import blur_privacy as bp
+import model_store
 import sam_follow
 import studio_theme as theme
+from studio_models import ModelsDialog
 from studio_titlebar import TitleBar
 from studio_widgets import (ElidedLabel, PlayButton, RegionDelegate, Segmented, Timeline,
                             region_colour, tool_button)
@@ -1262,6 +1264,7 @@ class Studio(QMainWindow):
         self.tray = None            # made with the first job or mark, to notify
         self.snapper = None
         self.snap_stopped = False
+        self.models_window = None
         self.markers = []           # Resolve markers to step through
         self.selected = -1          # the region with handles, that drags
         self.selection = []         # every selected region, in list order
@@ -1530,6 +1533,8 @@ class Studio(QMainWindow):
         self._action(find, "Analyse at Resolve markers...", None, self.analyse_markers)
         self._action(find, "Analyse the next 15 seconds", "Ctrl+R", self.analyse_here)
         self._action(find, "Stop", None, self.stop_job)
+        find.addSeparator()
+        self._action(find, "Models...", None, self.show_models)
 
         marks = bar.addMenu("&Markers")
         self._action(marks, "Load Resolve markers...", None, self.load_markers)
@@ -1741,6 +1746,8 @@ class Studio(QMainWindow):
             # box vanishes and nothing says why
             self.note("Still following the last mark - give it a moment (Esc stops "
                       "it) and place this one again")
+            return
+        if self._needs_models():
             return
         self.timer.stop()
         self.play_button.setText("Play")
@@ -2024,6 +2031,27 @@ class Studio(QMainWindow):
         self.events_list.blockSignals(False)
         self._update_delete_button()
 
+    # -- models ---------------------------------------------------------------
+    def show_models(self):
+        if self.models_window is None:
+            self.models_window = ModelsDialog(self)
+            self.models_window.changed.connect(self._models_changed)
+        self.models_window.refresh()
+        self.models_window.show()
+        self.models_window.raise_()
+
+    def _models_changed(self):
+        Snap.detectors = None            # loaded again with the new file next time
+
+    def _needs_models(self):
+        """Offer the download when something is missing, instead of failing later."""
+        lacking = model_store.missing()
+        if not lacking:
+            return False
+        self.note("Missing models: " + ", ".join(m["name"].lower() for m in lacking))
+        self.show_models()
+        return True
+
     # -- detection and rendering -------------------------------------------
     def note(self, text):
         self.log.setText(text)
@@ -2120,7 +2148,7 @@ class Studio(QMainWindow):
         return False
 
     def analyse_all(self):
-        if self._needs_video():
+        if self._needs_video() or self._needs_models():
             return
         answer = QMessageBox.question(
             self, "Analyse whole video",
@@ -2136,7 +2164,7 @@ class Studio(QMainWindow):
 
     def analyse_markers(self):
         """Detect only around markers exported from DaVinci Resolve."""
-        if self._needs_video():
+        if self._needs_video() or self._needs_models():
             return
         csv_path, _ = QFileDialog.getOpenFileName(
             self, "Resolve marker export (yellow = plate, purple = face)",
@@ -2203,7 +2231,7 @@ class Studio(QMainWindow):
 
     def analyse_here(self):
         """Detect in the next 15 seconds only - minutes instead of hours."""
-        if self._needs_video():
+        if self._needs_video() or self._needs_models():
             return
         self.save_report()
         if not self.report_path:
@@ -2261,6 +2289,8 @@ class Studio(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        if self.models_window:
+            self.models_window.shut_down()
         if self.job:
             self.job.stop()
             self.job.wait()

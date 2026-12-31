@@ -73,19 +73,15 @@ def _first_existing(names):
     return MODEL_DIR / names[-1]
 
 
-PLATE_MODEL = _first_existing(PLATE_MODELS)
-
-
 def plate_model_path(cfg):
     """privacy.plate_model when set - a file in models/ - else the best one present."""
     name = str(cfg.get("plate_model") or "").strip()
-    return MODEL_DIR / name if name else PLATE_MODEL
+    return MODEL_DIR / name if name else _first_existing(PLATE_MODELS)
 # Generic scene-text detection, used only where the plate detector came up empty.
 # A plate the plate model cannot recognise is still readable characters: on the
 # truck at 7:04 all three plate models return nothing at any confidence while this
 # boxes the number at 0.96.
 TEXT_MODEL = MODEL_DIR / "text_detection_en_ppocrv3_2023may.onnx"
-FACE_MODEL = _first_existing(FACE_MODELS)
 
 PERSON_LABEL = 1
 VEHICLE_LABELS = {3, 4, 6, 8}   # car, motorcycle, bus, truck
@@ -108,10 +104,11 @@ def load_detectors(cfg):
     face = plate = None
     if cfg.get("blur_faces", True):
         wanted = str(cfg.get("face_detector", "auto")).lower()
-        if wanted in ("auto", "yolo") and FACE_MODEL.exists():
-            runner = _YoloRunner(FACE_MODEL, cfg.get("use_gpu", True))
+        face_model = _first_existing(FACE_MODELS)
+        if wanted in ("auto", "yolo") and face_model.exists():
+            runner = _YoloRunner(face_model, cfg.get("use_gpu", True))
             face = {"kind": "yolo", "net": runner,
-                    "name": f"{FACE_MODEL.name} [{runner.device}]"}
+                    "name": f"{face_model.name} [{runner.device}]"}
         elif YUNET_MODEL.exists():
             face = {"kind": "yunet", "name": YUNET_MODEL.name,
                     "det": cv2.FaceDetectorYN.create(
@@ -119,9 +116,8 @@ def load_detectors(cfg):
                         float(cfg.get("face_confidence", 0.5)), 0.3, 5000)}
         else:
             raise FileNotFoundError(
-                f"No face model in {MODEL_DIR}. Fetch yolov11l-face/model.onnx from "
-                "the HuggingFace repo deepghs/yolo-face (save as face_yolo11l.onnx), "
-                "or YuNet from https://github.com/opencv/opencv_zoo")
+                f"No face model in {MODEL_DIR}. Download it in "
+                "Blur Studio: Detect > Models...")
     context = None
     if cfg.get("require_context", True):
         # One COCO pass per sampled frame gives person and vehicle boxes, used to
@@ -145,9 +141,7 @@ def load_detectors(cfg):
         if not path.exists():
             raise FileNotFoundError(
                 f"Plate model missing: {path}. "
-                "Fetch license-plate-finetune-v1s.onnx from the HuggingFace repo "
-                "morsetechlab/yolov11-license-plate-detection, or train one with "
-                "train_plates.py")
+                "Download it in Blur Studio: Detect > Models...")
         plate = _YoloRunner(path, cfg.get("use_gpu", True))
     text = load_text_detector(cfg) if cfg.get("blur_plates", True) else None
     return face, plate, context, text
