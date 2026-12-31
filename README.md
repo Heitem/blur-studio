@@ -5,6 +5,7 @@ correct every blur by hand before rendering.
 
 - `blur_privacy.py` - the detection and blurring pass, from the command line
 - `blur_studio.py` - the window for reviewing, correcting and rendering (`blur_studio.bat`)
+- `studio_theme.py`, `studio_widgets.py` - the window's colours, icons, timeline and region list
 - `sam_follow.py` - follows one plate or face through its whole pass with SAM 2.1
 - `train_plates.py` - trains and evaluates a plate model on your own hand-placed boxes
 
@@ -985,6 +986,11 @@ send one, with the video's name and how long it took, or the last line printed i
 failed. Adding a region sends one too, once the follow is done, with the time it covers.
 Clicking it brings the window forward. Whatever you stop yourself stays quiet.
 
+**The timeline shows every region**, plates in the upper lane and faces in the lower, in
+the colours of their boxes on the picture (green for anything placed by hand), with
+loaded Resolve markers as small triangles. Click or drag anywhere on it to move. The
+greys of the window are neutral so they do not tint how the footage is judged.
+
 **Stepping back is instant.** The footage has a keyframe every 8.3 s, so a seek
 decodes 125 frames on average before it can show one: 350 ms on the CPU, which every
 Left arrow, marker jump and click on the timeline used to cost. The window's reader
@@ -1000,7 +1006,9 @@ the last 400 MB of frames. Measured on the 2560x1314 HEVC footage:
 
 Stepping back past the kept frames decodes the 30 before, so the next 29 steps are
 kept too, and moves up to two seconds ahead skip frames with `grab()` instead of
-seeking. Only the window decodes on the GPU. Its frames differ from the CPU's by
+seeking. When something else fills the GPU's memory its decoder drops pictures, so each
+frame is checked against its own timestamp, and the reader moves to the CPU if one is
+missing or wrong. Only the window decodes on the GPU. Its frames differ from the CPU's by
 under one level in 255, invisible but enough to move a detector score, so the scan,
 the follows and the render stay on the CPU. Played straight through, the CPU is
 faster anyway (260 fps against 187), and over a SAM follow decoding is 3-11% of the

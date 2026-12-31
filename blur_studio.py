@@ -10,6 +10,7 @@ import copy
 import faulthandler
 from collections import OrderedDict
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -58,18 +59,20 @@ from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QRectF, QPointF, QtMsgT
                             qInstallMessageHandler)
 from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
-                               QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
+                               QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow,
-                               QMessageBox, QProgressBar, QPushButton, QSlider,
-                               QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QMessageBox, QProgressBar, QSizePolicy, QSystemTrayIcon,
+                               QVBoxLayout, QWidget)
 
 import blur_privacy as bp
 import sam_follow
+import studio_theme as theme
+from studio_widgets import (ElidedLabel, PlayButton, RegionDelegate, Segmented, Timeline,
+                            region_colour, tool_button)
 
 HERE = Path(__file__).resolve().parent
-KIND_COLOUR = {"plate": QColor(80, 190, 255), "face": QColor(255, 170, 60)}
-MANUAL_COLOUR = QColor(120, 255, 140)
+MANUAL_COLOUR = theme.MANUAL
 
 
 def timecode(seconds):
@@ -89,6 +92,10 @@ class Video:
     350 ms on the CPU and 170 ms on the GPU. Recent frames are kept, so
     stepping back is instant, and stepping back past them decodes a block.
     Display only: detection decodes on the CPU so its results do not shift.
+
+    With the GPU's memory full its decoder drops pictures, and OpenCV goes on
+    with the wrong ones. Each frame's own timestamp gives that away, and the
+    reader then moves to the CPU for good.
     """
 
     CACHE_BYTES = 400 * 2 ** 20
@@ -104,6 +111,7 @@ class Video:
             self.capture = cv2.VideoCapture(self.path)
         if not self.capture.isOpened():
             raise IOError(f"Could not open {path}")
+        self.gpu = self.capture.get(cv2.CAP_PROP_HW_ACCELERATION) > 0
         self.fps = self.capture.get(cv2.CAP_PROP_FPS) or 30.0
         self.count = int(self.capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         self.width = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -119,6 +127,8 @@ class Video:
         ok, frame = self.capture.read()
         if not ok:
             return None
+        if self.gpu and self._own_index() != self.pos:
+            return None
         self.cache[self.pos] = frame
         self.cache.move_to_end(self.pos)
         while len(self.cache) > self.limit:
@@ -126,11 +136,27 @@ class Video:
         self.pos += 1
         return frame
 
+    def _own_index(self):
+        return round(self.capture.get(cv2.CAP_PROP_POS_MSEC) * self.fps / 1000)
+
+    def _use_cpu(self):
+        self.capture.release()
+        self.capture = cv2.VideoCapture(self.path)
+        self.gpu = False
+        self.pos = 0
+
     def _seek(self, index):
         self.capture.set(cv2.CAP_PROP_POS_FRAMES, index)
         self.pos = index
 
     def _decode(self, index):
+        frame = self._fetch(index)
+        if frame is None and self.gpu:
+            self._use_cpu()
+            frame = self._fetch(index)
+        return frame
+
+    def _fetch(self, index):
         if index in self.cache:
             self.cache.move_to_end(index)
             return self.cache[index]
@@ -611,20 +637,18 @@ class Canvas(QWidget):
     # -- painting -----------------------------------------------------------
     def paintEvent(self, _event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(24, 24, 28))
+        painter.fillRect(self.rect(), QColor(14, 14, 15))
         if not self.pixmap:
-            painter.setPen(QColor(150, 150, 160))
-            painter.drawText(self.rect(), Qt.AlignCenter,
-                             "Open a video to begin  (Ctrl+O)")
+            self._paint_empty(painter)
             return
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
         self._scale, self._origin = self._fit()
         target = QRectF(self._origin.x(), self._origin.y(),
                         self.source[0] * self._scale, self.source[1] * self._scale)
         painter.drawPixmap(target, self.pixmap, QRectF(self.pixmap.rect()))
 
         for index, kind, source, box in self.boxes:
-            colour = (MANUAL_COLOUR if source == "manual"
-                      else KIND_COLOUR.get(kind, QColor(255, 255, 255)))
+            colour = region_colour(kind, source)
             chosen = index == self.selected
             picked = chosen or index in self.marked
             pad = self.manual_margin if source == "manual" else self.auto_margin
@@ -650,6 +674,19 @@ class Canvas(QWidget):
         if self._drag and self._drag[0] == "new":
             painter.setPen(QPen(MANUAL_COLOUR, 2, Qt.DotLine))
             painter.drawRect(QRectF(self._drag[1], self._drag[2]).normalized())
+
+    def _paint_empty(self, painter):
+        middle = self.rect().center()
+        theme.app_icon().paint(painter, middle.x() - 36, middle.y() - 92, 72, 72)
+        font = painter.font()
+        font.setPointSizeF(font.pointSizeF() * 1.5)
+        painter.setFont(font)
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(self.rect().adjusted(0, 30, 0, 0), Qt.AlignCenter,
+                         "Open a video to begin")
+        painter.setFont(self.font())
+        painter.setPen(QColor(theme.DIM))
+        painter.drawText(self.rect().adjusted(0, 86, 0, 0), Qt.AlignCenter, "Ctrl+O")
 
     @staticmethod
     def _corners(rect):
@@ -1211,6 +1248,7 @@ def _iou(a, b):
 class Studio(QMainWindow):
     def __init__(self):
         super().__init__()
+        theme.apply(QApplication.instance())
         self.setWindowTitle("Blur Studio")
         self.resize(1400, 880)
         self.video = None
@@ -1235,36 +1273,40 @@ class Studio(QMainWindow):
         self.canvas.picked.connect(self.pick)
         self.canvas.boxMoved.connect(self.box_moved)
 
-        self.slider = QSlider(Qt.Horizontal)
+        self.slider = Timeline()
         self.slider.setEnabled(False)
         self.slider.valueChanged.connect(self.slider_moved)
-        self.clock = QLabel("0:00.00 / 0:00.00")
-        self.clock.setMinimumWidth(230)
+        self.clock = QLabel()
+        self.clock.setObjectName("clock")
+        self.clock.setMinimumWidth(190)
+        self._show_clock(0, 0, 0)
 
-        self.play_button = QPushButton("Play")
+        self.play_button = PlayButton()
         self.play_button.clicked.connect(self.toggle_play)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.next_frame)
 
         self.back_5s = self._transport_button(
-            "<< 5s", "Back five seconds  (Shift+Left)", lambda: self.skip(-5))
+            "-5 s", "Back five seconds  (Shift+Left)", lambda: self.skip(-5))
         self.back_1s = self._transport_button(
-            "< 1s", "Back one second  (Ctrl+Left)", lambda: self.skip(-1))
+            "-1 s", "Back one second  (Ctrl+Left)", lambda: self.skip(-1))
         self.back_frame = self._transport_button(
-            "< Frame", "Previous frame  (Left)", lambda: self.step(-1))
+            "< Frame", "Previous frame  (Left)", lambda: self.step(-1),
+            "back_frame")
         self.next_frame_button = self._transport_button(
-            "Frame >", "Next frame  (Right)", lambda: self.step(1))
+            "Frame >", "Next frame  (Right)", lambda: self.step(1),
+            "next_frame")
         self.forward_1s = self._transport_button(
-            "1s >", "Forward one second  (Ctrl+Right)", lambda: self.skip(1))
+            "+1 s", "Forward one second  (Ctrl+Right)", lambda: self.skip(1))
         self.forward_5s = self._transport_button(
-            "5s >>", "Forward five seconds  (Shift+Right)", lambda: self.skip(5))
+            "+5 s", "Forward five seconds  (Shift+Right)", lambda: self.skip(5))
 
-        self.mode = QComboBox()
-        self.mode.addItems(["Select / edit", "Add blur"])
-        self.mode.currentIndexChanged.connect(
-            lambda index: setattr(self.canvas, "adding", index == 1))
-        self.kind = QComboBox()
-        self.kind.addItems(["plate", "face"])
+        self.mode = Segmented([
+            ("select", "Select", "select", "Select, move and resize regions  (A)"),
+            ("add", "Add blur", "add", "Click a plate or face, or draw a box round it  (A)")])
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.kind = Segmented([("plate", "Plate", None, "New regions are plates"),
+                               ("face", "Face", None, "New regions are faces")])
         self.hold = QDoubleSpinBox()
         self.hold.setRange(0.1, 10.0)
         self.hold.setValue(1.0)
@@ -1277,56 +1319,94 @@ class Studio(QMainWindow):
             "detector re-finding it as it goes.\nOne the detector cannot see is "
             "followed for the time on the left instead. Esc stops a follow early.")
 
-        self.undo_button = QPushButton("Undo")
-        self.undo_button.setToolTip("Undo the last change  (Ctrl+Z)")
-        self.undo_button.clicked.connect(self.undo)
-        self.redo_button = QPushButton("Redo")
-        self.redo_button.setToolTip("Redo what was undone  (Ctrl+Y)")
-        self.redo_button.clicked.connect(self.redo)
+        self.undo_button = tool_button("Undo", "undo", "Undo the last change  (Ctrl+Z)",
+                                       self.undo, "flat", icon_only=True)
+        self.redo_button = tool_button("Redo", "redo", "Redo what was undone  (Ctrl+Y)",
+                                       self.redo, "flat", icon_only=True)
 
         self.events_list = QListWidget()
         self.events_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.events_list.currentRowChanged.connect(self.list_picked)
         self.events_list.itemSelectionChanged.connect(self.list_selection_changed)
+        self.events_list.setItemDelegate(RegionDelegate(self.events_list))
+        self.events_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.events_list.setMouseTracking(True)
+        self.events_list.setToolTip("Ctrl-click or Shift-click for several")
+        self.count_label = QLabel("0")
+        self.count_label.setObjectName("pill")
+        self.count_label.setFixedHeight(18)
         self.span_label = QLabel("no region selected")
-        self.span_label.setStyleSheet("color:#99a0aa;")
-        self.start_here = QPushButton("Start here")
-        self.start_here.setToolTip("Make the selected region begin at the playhead  ([)")
-        self.start_here.clicked.connect(lambda: self.move_edge("start"))
-        self.end_here = QPushButton("End here")
-        self.end_here.setToolTip("Make the selected region end at the playhead  (])")
-        self.end_here.clicked.connect(lambda: self.move_edge("end"))
-        self.delete_button = QPushButton("Delete selected  (Del)")
-        self.delete_button.clicked.connect(self.delete_selected)
-        select_all = QPushButton("Select all")
-        select_all.clicked.connect(self.select_all)
-        self.select_all_button = select_all
+        self.span_label.setObjectName("dim")
+        self.start_here = tool_button(
+            "Start here", "start_edge", "Make the selected region begin at the playhead  ([)",
+            lambda: self.move_edge("start"))
+        self.end_here = tool_button(
+            "End here", "end_edge", "Make the selected region end at the playhead  (])",
+            lambda: self.move_edge("end"))
+        self.delete_button = tool_button("Delete selected  (Del)", "delete",
+                                         slot=self.delete_selected)
+        self.select_all_button = tool_button("Select all", None, "Select every region",
+                                             self.select_all, "flat")
         self.progress = QProgressBar()
+        self.progress.setFixedWidth(220)
         self.progress.setVisible(False)
-        self.log = QLabel("")
-        self.log.setWordWrap(True)
-        self.log.setStyleSheet("color:#99a0aa;")
+        self.stop_button = tool_button("Stop", "stop", "Stop the running job",
+                                       self.stop_job, "flat")
+        self.stop_button.setVisible(False)
+        self.log = ElidedLabel()
+        self.info = QLabel("")
+        self.info.setObjectName("dim")
 
         self._build_layout()
         self._build_actions()
         self._update_history_buttons()
-        self.statusBar().showMessage("Open a video to begin")
+        self._update_delete_button()
 
-    def _transport_button(self, text, tip, slot):
-        button = QPushButton(text)
-        button.setToolTip(tip)
-        button.setFixedWidth(84)
-        button.clicked.connect(slot)
+    def _transport_button(self, text, tip, slot, icon=None):
+        button = tool_button(text, icon, tip, slot, "flat", icon_only=bool(icon))
+        button.setFixedHeight(self.play_button.height())
         return button
 
+    def _build_toolbar(self):
+        def divider():
+            line = QFrame()
+            line.setObjectName("divider")
+            line.setFixedSize(1, 22)
+            return line
+
+        bar = QFrame()
+        bar.setObjectName("toolbar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(8, 7, 8, 7)
+        row.setSpacing(5)
+        hold_label = QLabel("Follow")
+        hold_label.setObjectName("dim")
+        for widget in (
+                tool_button("Open", "open", "Open a video  (Ctrl+O)", self.open_video, "flat"),
+                tool_button("Save", "save", "Save the report  (Ctrl+S)", self.save_report,
+                            "flat"),
+                divider(), self.undo_button, self.redo_button, divider(),
+                self.mode, self.kind, hold_label, self.hold, self.until_gone):
+            row.addWidget(widget)
+        row.addStretch(1)
+        row.addWidget(tool_button("Analyse", "detect", "Find plates and faces in the "
+                                  "whole video", self.analyse_all))
+        row.addWidget(tool_button("Render", "render", "Render the whole video with its "
+                                  "blurs", self.render_all, "primary"))
+        return bar
+
     def _build_layout(self):
-        # The scrub bar sits directly under the picture, where it lines up with
+        # The timeline sits directly under the picture, where it lines up with
         # what it is scrubbing; the buttons get their own row beneath it
         seekbar = QHBoxLayout()
+        seekbar.setSpacing(0)
         seekbar.addWidget(self.slider, 1)
         seekbar.addWidget(self.clock)
 
-        buttons = QHBoxLayout()
+        transport = QFrame()
+        transport.setObjectName("transport")
+        buttons = QHBoxLayout(transport)
+        buttons.setContentsMargins(0, 6, 0, 6)
         buttons.addStretch(1)
         for widget in (self.back_5s, self.back_1s, self.back_frame,
                        self.play_button, self.next_frame_button,
@@ -1334,48 +1414,59 @@ class Studio(QMainWindow):
             buttons.addWidget(widget)
         buttons.addStretch(1)
 
-        tools = QHBoxLayout()
-        tools.addWidget(QLabel("Mode:"))
-        tools.addWidget(self.mode)
-        tools.addWidget(QLabel("Kind:"))
-        tools.addWidget(self.kind)
-        tools.addWidget(QLabel("Follow for:"))
-        tools.addWidget(self.hold)
-        tools.addWidget(self.until_gone)
-        tools.addSpacing(18)
-        tools.addWidget(self.undo_button)
-        tools.addWidget(self.redo_button)
-        tools.addStretch(1)
-
         left = QVBoxLayout()
+        left.setSpacing(0)
         left.addWidget(self.canvas, 1)
         left.addLayout(seekbar)
-        left.addLayout(buttons)
-        left.addLayout(tools)
-        left.addWidget(self.progress)
-        left.addWidget(self.log)
+        left.addWidget(transport)
 
-        right = QVBoxLayout()
-        right.addWidget(QLabel("Blur regions   (Ctrl-click or Shift-click for several)"))
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel.setFixedWidth(300)
+        right = QVBoxLayout(panel)
+        right.setContentsMargins(12, 10, 12, 12)
+        right.setSpacing(8)
+        heading = QLabel("Blur regions")
+        heading.setObjectName("heading")
+        top = QHBoxLayout()
+        top.addWidget(heading)
+        top.addWidget(self.count_label, 0, Qt.AlignVCenter)
+        top.addStretch(1)
+        top.addWidget(self.select_all_button)
+        right.addLayout(top)
         right.addWidget(self.events_list, 1)
         right.addWidget(self.span_label)
         edges = QHBoxLayout()
+        for button in (self.start_here, self.end_here, self.delete_button):
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         edges.addWidget(self.start_here)
         edges.addWidget(self.end_here)
         right.addLayout(edges)
-        right.addWidget(self.select_all_button)
         right.addWidget(self.delete_button)
 
-        panel = QWidget()
-        panel.setLayout(right)
-        panel.setFixedWidth(320)
-
         row = QHBoxLayout()
+        row.setSpacing(0)
         row.addLayout(left, 1)
         row.addWidget(panel)
         holder = QWidget()
-        holder.setLayout(row)
+        whole = QVBoxLayout(holder)
+        whole.setContentsMargins(0, 0, 0, 0)
+        whole.setSpacing(0)
+        whole.addWidget(self._build_toolbar())
+        whole.addLayout(row, 1)
         self.setCentralWidget(holder)
+
+        status = self.statusBar()
+        status.setSizeGripEnabled(False)
+        status.setContentsMargins(10, 2, 10, 2)
+        status.addWidget(self.log, 1)
+        status.addPermanentWidget(self.progress)
+        status.addPermanentWidget(self.stop_button)
+        status.addPermanentWidget(self.info)
+
+    def _mode_changed(self, index):
+        self.canvas.adding = index == 1
+        self.canvas.setCursor(Qt.CrossCursor if index == 1 else Qt.ArrowCursor)
 
     def _build_actions(self):
         bar = self.menuBar()
@@ -1447,6 +1538,7 @@ class Studio(QMainWindow):
             QMessageBox.critical(self, "Blur Studio", str(error))
             return
         self.regions.blank(self.video)
+        self.markers = []
         self.report_path = None
         self.selection, self.selected = [], -1
         self.slider.setEnabled(True)
@@ -1457,9 +1549,10 @@ class Studio(QMainWindow):
         beside = Path(path).with_name(f"blur_report_{Path(path).stem}.json")
         if beside.exists():
             self._read_report(beside)
-        self.statusBar().showMessage(
-            f"{Path(path).name}   {self.video.width}x{self.video.height}   "
-            f"{self.video.fps:.2f} fps   {self.video.count} frames")
+        self.setWindowTitle(f"{Path(path).name} - Blur Studio")
+        self.info.setText(
+            f"{self.video.width} x {self.video.height}    {self.video.fps:.2f} fps    "
+            f"{self.video.count} frames")
 
     def load_report(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load blur report", "",
@@ -1535,9 +1628,13 @@ class Studio(QMainWindow):
         self.update_clock()
 
     def update_clock(self):
-        total = self.video.count / self.video.fps if self.video.fps else 0
-        self.clock.setText(f"{timecode(self.video.index / self.video.fps)} / "
-                           f"{timecode(total)}    frame {self.video.index}")
+        fps = self.video.fps or 30.0
+        self._show_clock(self.video.index / fps, self.video.count / fps, self.video.index)
+
+    def _show_clock(self, now, total, frame):
+        self.clock.setText(
+            f'<div style="font-size:19px; font-weight:600">{timecode(now)}</div>'
+            f'<div style="color:{theme.DIM}">of {timecode(total)} &nbsp; frame {frame}</div>')
 
     def redraw(self):
         if not self.video:
@@ -1547,6 +1644,8 @@ class Studio(QMainWindow):
                   self.regions.events[index].get("source", "auto"), box)
                  for index, box in self.regions.at(moment)]
         self.canvas.show_boxes(boxes, self.selected, self.selection)
+        self.slider.show_regions(self.regions.events, self.selection, self.markers,
+                                 self.video.fps)
 
     def slider_moved(self, value):
         if self.video and value != self.video.index:
@@ -1866,9 +1965,15 @@ class Studio(QMainWindow):
             item = QListWidgetItem(
                 f"{timecode(event['start'])}   {event['kind']:<5} {mark}   "
                 f"{event.get('duration', 0):.1f}s{marks}")
+            detail = event["kind"].capitalize()
             if event.get("source") == "manual":
-                item.setForeground(MANUAL_COLOUR)
+                detail += f", by hand, {marks.strip()}"
+            item.setData(Qt.UserRole, {
+                "kind": event["kind"], "source": event.get("source", "auto"),
+                "start": timecode(event["start"]), "detail": detail,
+                "duration": f"{event.get('duration', 0):.1f} s"})
             self.events_list.addItem(item)
+        self.count_label.setText(str(len(self.regions.events)))
         self.selection = [i for i in self.selection
                           if 0 <= i < len(self.regions.events)]
         for index in self.selection:
@@ -1901,7 +2006,8 @@ class Studio(QMainWindow):
                                     "Something is already running.")
             return
         self.progress.setVisible(True)
-        self.progress.setRange(0, 0)
+        self.progress.setRange(0, 0)         # busy, until a percentage is printed
+        self.stop_button.setVisible(True)
         self.note(f"{label}...")
         self._show_tray()
         self.job_started = time.monotonic()
@@ -1913,12 +2019,20 @@ class Studio(QMainWindow):
     def _job_line(self, text):
         if text.strip():
             self.note(text.strip())
+        percent = re.search(r"\((\d+)%\)", text)
+        marker = re.search(r"marker (\d+)/(\d+)", text)
+        if percent:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(int(percent.group(1)))
+        elif marker:
+            self.progress.setRange(0, int(marker.group(2)))
+            self.progress.setValue(int(marker.group(1)))
 
     def _show_tray(self):
         """Windows only shows a notification for an icon that is in the tray."""
         if self.tray is None and QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = QSystemTrayIcon(
-                self.style().standardIcon(QStyle.SP_MediaPlay), self)
+                theme.app_icon(), self)
             self.tray.setToolTip("Blur Studio")
             self.tray.activated.connect(lambda _reason: self._come_forward())
             self.tray.messageClicked.connect(self._come_forward)
@@ -1939,6 +2053,7 @@ class Studio(QMainWindow):
         last_line = self.log.text()
         self._retire("job")
         self.progress.setVisible(False)
+        self.stop_button.setVisible(False)
         name = Path(self.video.path).name if self.video else ""
         minutes, seconds = divmod(int(time.monotonic() - self.job_started), 60)
         if code == 0:
@@ -2015,6 +2130,7 @@ class Studio(QMainWindow):
             return
         total = self.video.count / self.video.fps
         self.markers = [m for m in markers if 0 <= m["t"] < total]
+        self.redraw()
         late = len(markers) - len(self.markers)
         self.note(f"{len(self.markers)} markers loaded - N goes to the next one, click the "
                   f"plate or face there and SAM follows it"
@@ -2132,6 +2248,10 @@ def log_qt_messages(stream):
 
 
 def main():
+    if sys.platform == "win32":
+        # Its own taskbar button and icon, instead of Python's
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BlurStudio")
     application = QApplication(sys.argv)
     application.setApplicationName("Blur Studio")
     if CRASH_STREAM:

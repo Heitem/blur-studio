@@ -17,6 +17,8 @@ SKIP = 77          # exit code for "could not run", as opposed to failed
 CLIPS = {"clip.mp4": (2515, True), "clip2.mp4": (82, False)}
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Offscreen Qt has no fonts of its own, and its placeholder boxes are far too wide
+os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
 sys.path.insert(0, str(ROOT))
 WORK.mkdir(parents=True, exist_ok=True)
 

@@ -49,6 +49,29 @@ for expected in range(121, 160):
         bad.append(detail)
 check("advance plays in order", not bad, "; ".join(bad[:3]))
 
+print("\n-- a GPU decoder that slips or fails")
+class Broken:
+    """The real capture, but off by two frames or giving nothing after a seek."""
+    def __init__(self, real, mode): self.real, self.mode, self.sought = real, mode, False
+    def set(self, prop, value):
+        self.sought = True
+        return self.real.set(prop, value - 2 if self.mode == "slips" else value)
+    def read(self):
+        return (False, None) if self.sought and self.mode == "fails" else self.real.read()
+    def __getattr__(self, name): return getattr(self.real, name)
+
+for mode in ("slips", "fails"):
+    broken = bs.Video(clip)
+    broken.gpu, broken.capture = True, Broken(broken.capture, mode)
+    bad = []
+    for index in (200, 199, 198, 30, 31, 250):
+        ok, detail = same(index, broken.at(index))
+        if broken.index != index or not ok:
+            bad.append(detail)
+    check(f"{mode}: still the right frames, from the CPU", not bad and not broken.gpu,
+          "; ".join(bad[:3]))
+    broken.release()
+
 video.at(len(truth) - 1)
 check("advance stops at the end", video.advance() is None and video.index == len(truth) - 1)
 check("cache stays bounded", len(video.cache) <= video.limit, f"{len(video.cache)}/{video.limit}")
