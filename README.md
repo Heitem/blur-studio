@@ -1105,3 +1105,13 @@ YOLO26m would roughly halve the plate pass, the largest single cost of a scan. W
 couple of hundred scenes the larger model is the likelier to memorise rather than
 generalise, so train both and take m unless x is clearly better. YOLO26 and the
 Ultralytics library are AGPL-3.0, like the plate model already in use.
+
+## Contributing
+
+Pull requests are welcome. Run `tests\run_all.py` first, and say in the pull request
+what you changed and why.
+
+## Licence
+
+Blur Studio is under the [GNU AGPL-3.0](LICENSE). The models it downloads are not part of
+this repository and keep the licences given on their own pages.
