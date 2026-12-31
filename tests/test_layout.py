@@ -41,8 +41,21 @@ xs = [(name, widget.mapTo(w, widget.rect().topLeft()).x()) for name, widget in
        ("1s >", w.forward_1s), ("5s >>", w.forward_5s)]]
 check("buttons run in playback order", [n for n, _ in sorted(xs, key=lambda p: p[1])] ==
       [n for n, _ in xs], str([n for n, _ in sorted(xs, key=lambda p: p[1])]))
-check("buttons are centred", abs((xs[0][1] - 0) - (w.canvas.width() - (xs[-1][1] + w.forward_5s.width()))) < 40,
-      f"left gap {xs[0][1]}, right gap {w.canvas.width() - (xs[-1][1] + w.forward_5s.width())}")
+left_edge = w.canvas.mapTo(w, w.canvas.rect().topLeft()).x()
+left_gap = xs[0][1] - left_edge
+right_gap = left_edge + w.canvas.width() - (xs[-1][1] + w.forward_5s.width())
+check("buttons are centred under the picture", abs(left_gap - right_gap) < 40,
+      f"left gap {left_gap}, right gap {right_gap}")
+
+print("\n-- regions on the left, and out of the way when asked")
+check("panel left of the picture", w.panel.geometry().right() < left_edge)
+width = w.canvas.width()
+w.toggle_panel(); app.processEvents()
+check("hidden, the picture takes its room", w.panel.isHidden() and w.canvas.width() >= width + 295,
+      f"{width} -> {w.canvas.width()}")
+w.toggle_panel(); app.processEvents()
+check("shown again", not w.panel.isHidden() and w.canvas.width() == width)
+check("bottom bar is slim", w.statusBar().height() <= 20, f"{w.statusBar().height()}")
 
 print("\n-- the seekbar still takes the width, clock still on its right")
 check("slider takes what the clock leaves", 

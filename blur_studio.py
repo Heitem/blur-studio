@@ -55,7 +55,8 @@ CRASH_STREAM, CRASHED_BEFORE = (open_crash_log() if __name__ == "__main__"
                                 else (None, False))
 
 import cv2
-from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QRectF, QPointF, QtMsgType,
+from PySide6.QtCore import (Qt, QEvent, QThread, Signal, QTimer, QRectF, QPointF, QSize,
+                            QtMsgType,
                             qInstallMessageHandler)
 from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPen,
                            QPixmap, QShortcut)
@@ -68,6 +69,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
 import blur_privacy as bp
 import sam_follow
 import studio_theme as theme
+from studio_titlebar import TitleBar
 from studio_widgets import (ElidedLabel, PlayButton, RegionDelegate, Segmented, Timeline,
                             region_colour, tool_button)
 
@@ -1348,19 +1350,30 @@ class Studio(QMainWindow):
         self.select_all_button = tool_button("Select all", None, "Select every region",
                                              self.select_all, "flat")
         self.progress = QProgressBar()
-        self.progress.setFixedWidth(220)
+        self.progress.setFixedSize(220, 12)
         self.progress.setVisible(False)
         self.stop_button = tool_button("Stop", "stop", "Stop the running job",
-                                       self.stop_job, "flat")
+                                       self.stop_job, "slim")
+        self.stop_button.setIconSize(QSize(11, 11))
         self.stop_button.setVisible(False)
         self.log = ElidedLabel()
         self.info = QLabel("")
         self.info.setObjectName("dim")
 
+        self.title_bar = TitleBar(self, QApplication.platformName() == "windows")
+        self.setMenuWidget(self.title_bar)
+        self.panel_button = tool_button("Regions", "panel", "Hide the blur regions  (Ctrl+B)",
+                                        self.toggle_panel, "flat", icon_only=True)
         self._build_layout()
         self._build_actions()
         self._update_history_buttons()
         self._update_delete_button()
+        # The picture holds the keyboard, so arrows step frames and not a number box
+        self.canvas.setFocusPolicy(Qt.ClickFocus)
+        self.hold.setFocusPolicy(Qt.ClickFocus)
+        self.hold.editingFinished.connect(self.canvas.setFocus)
+        self.until_gone.setFocusPolicy(Qt.NoFocus)
+        self.canvas.setFocus()
 
     def _transport_button(self, text, tip, slot, icon=None):
         button = tool_button(text, icon, tip, slot, "flat", icon_only=bool(icon))
@@ -1382,6 +1395,7 @@ class Studio(QMainWindow):
         hold_label = QLabel("Follow")
         hold_label.setObjectName("dim")
         for widget in (
+                self.panel_button,
                 tool_button("Open", "open", "Open a video  (Ctrl+O)", self.open_video, "flat"),
                 tool_button("Save", "save", "Save the report  (Ctrl+S)", self.save_report,
                             "flat"),
@@ -1420,7 +1434,7 @@ class Studio(QMainWindow):
         left.addLayout(seekbar)
         left.addWidget(transport)
 
-        panel = QFrame()
+        panel = self.panel = QFrame()
         panel.setObjectName("panel")
         panel.setFixedWidth(300)
         right = QVBoxLayout(panel)
@@ -1446,8 +1460,8 @@ class Studio(QMainWindow):
 
         row = QHBoxLayout()
         row.setSpacing(0)
-        row.addLayout(left, 1)
         row.addWidget(panel)
+        row.addLayout(left, 1)
         holder = QWidget()
         whole = QVBoxLayout(holder)
         whole.setContentsMargins(0, 0, 0, 0)
@@ -1458,18 +1472,41 @@ class Studio(QMainWindow):
 
         status = self.statusBar()
         status.setSizeGripEnabled(False)
-        status.setContentsMargins(10, 2, 10, 2)
+        status.setContentsMargins(8, 0, 8, 0)
+        status.setFixedHeight(20)
         status.addWidget(self.log, 1)
         status.addPermanentWidget(self.progress)
         status.addPermanentWidget(self.stop_button)
         status.addPermanentWidget(self.info)
+
+    def toggle_panel(self):
+        shown = self.panel.isHidden()
+        self.panel.setVisible(shown)
+        self.panel_button.setToolTip(
+            f"{'Hide' if shown else 'Show'} the blur regions  (Ctrl+B)")
+
+    def nativeEvent(self, kind, message):
+        bar = getattr(self, "title_bar", None)
+        answer = bar.handle(int(message)) if bar else None
+        if answer is None:
+            return super().nativeEvent(kind, message)
+        return True, answer
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.title_bar.install()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "title_bar"):
+            self.title_bar.update_state()
 
     def _mode_changed(self, index):
         self.canvas.adding = index == 1
         self.canvas.setCursor(Qt.CrossCursor if index == 1 else Qt.ArrowCursor)
 
     def _build_actions(self):
-        bar = self.menuBar()
+        bar = self.title_bar.menus
         files = bar.addMenu("&File")
         self._action(files, "Open video...", "Ctrl+O", self.open_video)
         self._action(files, "Load report...", "Ctrl+L", self.load_report)
@@ -1484,6 +1521,9 @@ class Studio(QMainWindow):
         edit.addSeparator()
         self._action(edit, "Select all regions", None, self.select_all)
         self._action(edit, "Delete selected", None, self.delete_selected)
+
+        view = bar.addMenu("&View")
+        self._action(view, "Show or hide the blur regions", "Ctrl+B", self.toggle_panel)
 
         find = bar.addMenu("&Detect")
         self._action(find, "Analyse whole video", None, self.analyse_all)

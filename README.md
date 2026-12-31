@@ -5,7 +5,8 @@ correct every blur by hand before rendering.
 
 - `blur_privacy.py` - the detection and blurring pass, from the command line
 - `blur_studio.py` - the window for reviewing, correcting and rendering (`blur_studio.bat`)
-- `studio_theme.py`, `studio_widgets.py` - the window's colours, icons, timeline and region list
+- `studio_theme.py`, `studio_widgets.py`, `studio_titlebar.py` - the window's colours, icons,
+  timeline, region list and title bar
 - `sam_follow.py` - follows one plate or face through its whole pass with SAM 2.1
 - `train_plates.py` - trains and evaluates a plate model on your own hand-placed boxes
 
@@ -985,6 +986,10 @@ microseconds), and closing the window waits for a running mark or job.
 send one, with the video's name and how long it took, or the last line printed if it
 failed. Adding a region sends one too, once the follow is done, with the time it covers.
 Clicking it brings the window forward. Whatever you stop yourself stays quiet.
+
+**The regions are on the left**, and Ctrl+B or the first toolbar button hides them to give
+the picture their room. The menus are in the title bar (`studio_titlebar.py`), which takes
+over only the caption: Windows keeps the frame, so resizing and snapping work as usual.
 
 **The timeline shows every region**, plates in the upper lane and faces in the lower, in
 the colours of their boxes on the picture (green for anything placed by hand), with

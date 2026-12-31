@@ -37,6 +37,11 @@ ICONS = {
     "detect": '<circle cx="11" cy="11" r="6"/><path d="M15.500 15.500L21 21"/>',
     "render": '<path d="M3 5h18v14H3zM8 5v14M16 5v14M3 12h5M16 12h5"/>',
     "delete": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>',
+    "panel": '<path d="M3 4h18v16H3zM9 4v16"/>',
+    "minimise": '<path d="M6 12h12"/>',
+    "maximise": '<path d="M6 6h12v12H6z"/>',
+    "restore": '<path d="M6 9h9v9H6zM9 9V6h9v9h-3"/>',
+    "close": '<path d="M6 6l12 12M18 6L6 18"/>',
     "stop": '<path class="F" d="M6 6h12v12H6z"/>',
     "start_edge": '<path d="M5 4v16M20 12H9M13 8l-4 4 4 4"/>',
     "end_edge": '<path d="M19 4v16M4 12h11M11 8l4 4-4 4"/>',
@@ -86,7 +91,8 @@ def app_icon():
 
 
 STYLE = f"""
-QMenuBar {{ background: {PANEL}; padding: 2px 6px; }}
+QWidget#titlebar {{ background: {PANEL}; }}
+QMenuBar {{ background: transparent; padding: 2px 4px; }}
 QMenuBar::item {{ padding: 5px 10px; background: transparent; border-radius: 4px; }}
 QMenuBar::item:selected {{ background: {HOVER}; }}
 QMenu {{ background: {PANEL}; border: 1px solid {LINE}; padding: 5px; }}
@@ -98,7 +104,7 @@ QMenu::separator {{ height: 1px; background: {LINE}; margin: 5px 8px; }}
 QFrame#toolbar {{ background: {PANEL}; border-top: 1px solid {EDGE};
                   border-bottom: 1px solid {EDGE}; }}
 QFrame#transport {{ background: {PANEL}; }}
-QFrame#panel {{ background: {PANEL}; border-left: 1px solid {EDGE}; }}
+QFrame#panel {{ background: {PANEL}; border-right: 1px solid {EDGE}; }}
 QFrame#divider {{ background: {LINE}; }}
 QLabel#heading {{ font-weight: 600; }}
 QLabel#dim {{ color: {DIM}; }}
@@ -113,6 +119,12 @@ QToolButton:disabled, QPushButton:disabled {{ color: {OFF}; background: {PANEL};
 QToolButton#flat {{ background: transparent; border-color: transparent; padding: 5px 6px; }}
 QToolButton#flat:hover {{ background: {HOVER}; }}
 QToolButton#flat:pressed {{ background: {EDGE}; }}
+QToolButton#slim {{ background: transparent; border: none; padding: 0 4px; font-size: 11px; }}
+QToolButton#slim:hover {{ background: {HOVER}; }}
+QToolButton#caption, QToolButton#closer {{ background: transparent; border: none;
+                                           border-radius: 0; padding: 0; }}
+QToolButton#caption:hover {{ background: {HOVER}; }}
+QToolButton#closer:hover {{ background: #c42b1c; }}
 QToolButton#play {{ border-radius: 17px; padding: 0; }}
 QToolButton#primary {{ background: {ACCENT}; color: white; font-weight: 600; }}
 QToolButton#primary:hover {{ background: #5189f4; }}
@@ -132,8 +144,9 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
 QStatusBar {{ background: {PANEL}; border-top: 1px solid {EDGE}; }}
 QStatusBar::item {{ border: none; }}
+QStatusBar QLabel {{ font-size: 11px; }}
 QProgressBar {{ background: {WINDOW}; border: 1px solid {EDGE}; border-radius: 4px;
-                height: 14px; text-align: center; font-size: 11px; }}
+                text-align: center; font-size: 10px; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {LINE}; padding: 4px; }}
 """

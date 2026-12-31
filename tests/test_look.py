@@ -21,6 +21,15 @@ w.open_video(); app.processEvents()
 check("a new video drops the old markers", w.markers == [])
 check("title names the video", "clip.mp4" in w.windowTitle())
 
+print("\n-- keyboard")
+w.activateWindow(); app.processEvents()
+def press(key):
+    QTest.keyClick(app.focusWidget() or w, key)
+w.show_index(100); press(Qt.Key_Right)
+check("arrows step frames from the start", w.video.index == 101, f"index {w.video.index}")
+QTest.mouseClick(w.hold.lineEdit(), Qt.LeftButton); press(Qt.Key_Return); press(Qt.Key_Left)
+check("and again after editing the follow time", w.video.index == 100, f"index {w.video.index}")
+
 print("\n-- timeline")
 line = w.slider
 for frame in (0, 150, 299):
