@@ -9,8 +9,10 @@ import os
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QAbstractItemView, QListWidget, QListWidgetItem, QMessageBox
+
+from studio_widgets import RegionDelegate
 
 MARK_MODE = 2
 NEAR_FRAMES = 15        # a mark shows, faded, this far from its own frame
@@ -27,6 +29,7 @@ class Marking:
         self.track_done = 0
         self.track_problems = []
         self._waiting, self._waiting_for = set(), None
+        self._listed = None         # what the list shows, to redo it only on change
 
     # -- the file beside the video --------------------------------------------
     def _marks_path(self):
@@ -154,8 +157,96 @@ class Marking:
         self.track_button.setText(f"Track ({len(waiting)})" if waiting else "Track")
         self.track_button.setEnabled(bool(waiting) and self.tracking is None)
         self._update_history_buttons()
+        self._list_marks()
         return self.markers + [dict(mark, done=mark["id"] not in waiting)
                                for mark in self.marks]
+
+    # -- the list ---------------------------------------------------------------
+    def _build_marks_list(self):
+        self.marks_list = QListWidget()
+        self.marks_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.marks_list.setItemDelegate(RegionDelegate(self.marks_list))
+        self.marks_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.marks_list.setMouseTracking(True)
+        self.marks_list.currentRowChanged.connect(self._mark_picked)
+        self.marks_list.itemSelectionChanged.connect(self._update_marks_button)
+
+    def _mark_state(self, mark):
+        """The word on the right of a row, and what there is to say about it."""
+        problem = next((why for one, why in self.track_problems
+                        if one["id"] == mark["id"]), "")
+        if mark is self.tracking:
+            return "Tracking", ""
+        if mark["id"] in self._waiting:
+            return ("Failed", problem) if problem else ("To track", "")
+        return ("Check", problem) if problem else ("Tracked", "")
+
+    def _list_marks(self):
+        rows = [(mark, *self._mark_state(mark))
+                for mark in sorted(self.marks, key=lambda mark: mark["frame"])]
+        listed = [(mark["id"], state, problem) for mark, state, problem in rows]
+        if listed == self._listed:
+            return
+        self._listed = listed
+        chosen = {item.data(Qt.UserRole)["id"] for item in self.marks_list.selectedItems()}
+        current = self.marks_list.currentItem()
+        current = current.data(Qt.UserRole)["id"] if current else None
+        scrolled = self.marks_list.verticalScrollBar().value()
+        self.marks_list.blockSignals(True)
+        self.marks_list.clear()
+        for mark, state, problem in rows:
+            detail = mark["kind"].capitalize() + (", drawn box" if mark["box"] else "")
+            item = QListWidgetItem(f"{self._timecode(mark['t'])} {mark['kind']} {state}")
+            item.setData(Qt.UserRole, {
+                "id": mark["id"], "kind": mark["kind"], "source": "mark",
+                "start": self._timecode(mark["t"]), "duration": state,
+                "detail": f"{detail}, {problem}" if problem else detail})
+            item.setToolTip(problem)
+            self.marks_list.addItem(item)
+            if mark["id"] == current:
+                self.marks_list.setCurrentItem(item)
+        for row in range(self.marks_list.count()):
+            item = self.marks_list.item(row)
+            item.setSelected(item.data(Qt.UserRole)["id"] in chosen)
+        self.marks_list.blockSignals(False)
+        self.marks_list.verticalScrollBar().setValue(scrolled)
+        self.panel_tabs.setLabel(1, f"Marks  {len(rows)}")
+        self._update_marks_button()
+
+    def _picked_marks(self):
+        ids = {item.data(Qt.UserRole)["id"] for item in self.marks_list.selectedItems()}
+        return [mark for mark in self.marks if mark["id"] in ids]
+
+    def _update_marks_button(self):
+        count = len(self.marks_list.selectedItems())
+        self.remove_marks_button.setEnabled(count > 0)
+        self.remove_marks_button.setText(
+            f"Remove {count} marks  (Del)" if count > 1 else "Remove mark  (Del)")
+
+    def _mark_picked(self, row):
+        """Show the frame a mark was placed on."""
+        item = self.marks_list.item(row)
+        if item is None or not self.video:
+            return
+        mark = next(m for m in self.marks if m["id"] == item.data(Qt.UserRole)["id"])
+        self.timer.stop()
+        self.play_button.setText("Play")
+        self.selection, self.selected = [], -1      # Del is for the mark now
+        self._sync_list_selection()
+        self.show_index(mark["frame"])
+
+    def remove_picked_marks(self):
+        picked = [mark for mark in self._picked_marks() if mark is not self.tracking]
+        if not picked:
+            return
+        if len(picked) > 1 and QMessageBox.question(
+                self, "Remove marks", f"Remove {self._count(picked)}? "
+                "Regions already tracked stay.") != QMessageBox.Yes:
+            return
+        gone = {mark["id"] for mark in picked}
+        self.marks = [mark for mark in self.marks if mark["id"] not in gone]
+        self._marks_changed()
+        self.note(f"Removed {self._count(picked)}")
 
     # -- tracking -------------------------------------------------------------
     def start_tracking(self):

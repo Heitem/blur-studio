@@ -65,6 +65,32 @@ check("back after opening again", [m["id"] for m in w.marks] == ids)
 w.show_index(0); w.goto_marker(1)
 check("N goes to marks in order", w.video.index == 80, f"{w.video.index}")
 
+print("\n-- the list of marks")
+def rows():
+    data = [w.marks_list.item(i).data(Qt.UserRole) for i in range(w.marks_list.count())]
+    return [(d["start"], d["kind"], d["duration"]) for d in data]
+def pick_row(row, keys=Qt.NoModifier):
+    spot = w.marks_list.visualItemRect(w.marks_list.item(row)).center()
+    QTest.mouseClick(w.marks_list.viewport(), Qt.LeftButton, keys, spot)
+check("marking shows it", w.panel_tabs.currentIndex() == 1 and w.marks_list.isVisible())
+check("every mark, in video order", len(rows()) == 3 and
+      [r[0] for r in rows()] == sorted(r[0] for r in rows())
+      and all(r[2] == "To track" for r in rows()), str(rows()))
+check("counted on the tab", w.panel_tabs.group.button(1).text() == "Marks  3")
+w.show_index(0); pick_row(2)
+last = max(w.marks, key=lambda m: m["frame"])
+check("clicking one goes to its frame", w.video.index == last["frame"], f"{w.video.index}")
+w.add_mark(50, 50, 10); w.add_mark(60, 60, 12)
+check("the picked one stays picked when others are added",
+      [m["id"] for m in w._picked_marks()] == [last["id"]])
+pick_row(0); QTest.keyClick(w, Qt.Key_Delete)
+check("Del removes the picked mark", len(rows()) == 4 and not any(m["frame"] == 10 for m in w.marks))
+bs.QMessageBox.question = staticmethod(lambda *a, **k: bs.QMessageBox.No)
+w.select_all(); QTest.keyClick(w, Qt.Key_Delete)
+check("several are asked about first", len(rows()) == 4)
+w.marks_list.clearSelection(); pick_row(0); w.remove_marks_button.click()
+check("the button removes too", len(rows()) == 3 and [m["id"] for m in w.marks] == ids)
+
 print("\n-- tracking them all")
 class Fake(QThread):
     """Answers like Snap, without the models."""
@@ -100,6 +126,15 @@ check("the one placed meanwhile was tracked too",
       any(abs(e["start"] - (20 / 30 - 0.5)) < 0.01 for e in w.regions.events))
 check("told once, with what to check", len(sent) == 1 and "no good" in sent[0][1]
       and "nothing detected" in sent[0][1], str(sent))
+states = [r[2] for r in rows()]
+check("the list says how each went", states.count("Failed") == 1 and states.count("Check") == 1
+      and states.count("Tracked") == 4, str(states))
+w.pick(0); w.marks_list.item(0)
+kept_marks = len(w.marks)
+regions = len(w.regions.events); QTest.keyClick(w, Qt.Key_Delete)
+check("Del on a picked region leaves the marks alone",
+      len(w.regions.events) == regions - 1 and len(w.marks) == kept_marks)
+w.regions.undo(); w.refresh_list(); w.redraw()
 check("only the failed one is left", w.track_button.text() == "Track (1)", w.track_button.text())
 
 print("\n-- stopping, and opening a video meanwhile")

@@ -54,7 +54,7 @@ plate, face, empty = colour(2, 30), colour(6, 52), colour(6, 30)
 check("plate drawn blue in the upper lane", plate.blue() > plate.red() + 40, plate.name())
 check("face drawn orange in the lower lane", face.red() > face.blue() + 40, face.name())
 check("nothing drawn where nothing blurs", abs(empty.red() - empty.blue()) < 10, empty.name())
-check("count shown", w.count_label.text() == "2")
+check("count shown", w.panel_tabs.group.button(0).text() == "Regions  2")
 check("rows carry their details",
       w.events_list.item(1).data(Qt.UserRole)["detail"] == "Face")
 

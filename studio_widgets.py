@@ -77,6 +77,9 @@ class Segmented(QWidget):
     def setCurrentIndex(self, index):
         self.group.button(index).setChecked(True)
 
+    def setLabel(self, index, text):
+        self.group.button(index).setText(text)
+
     def currentText(self):
         return self.values[self.currentIndex()]
 

@@ -42,6 +42,8 @@ file is pinned to one version and checked before use (`model_store.py`).
 2. Click each plate or face once, or draw a box round it. **1** marks plates, **2**
    faces. Marking is instant and works while the video plays. Click a mark again, or
    Ctrl+Z, to take it away; **N** and **Shift+N** step through them.
+   The **Marks** tab on the left lists them all with how each went (To track, Tracked,
+   Check, Failed). Click one to go to its frame, Del to remove it.
 3. Press **Track** (Ctrl+T). Each mark is snapped to the detected plate or face and
    followed by SAM both ways until it leaves the picture, one after another, in the
    background. More marks can be placed meanwhile and join in. Esc or Stop ends it, and

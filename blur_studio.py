@@ -63,7 +63,8 @@ from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow,
-                               QMessageBox, QProgressBar, QSizePolicy, QSystemTrayIcon,
+                               QMessageBox, QProgressBar, QSizePolicy, QStackedWidget,
+                               QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
 import blur_privacy as bp
@@ -1374,9 +1375,14 @@ class Studio(Marking, QMainWindow):
         self.events_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.events_list.setMouseTracking(True)
         self.events_list.setToolTip("Ctrl-click or Shift-click for several")
-        self.count_label = QLabel("0")
-        self.count_label.setObjectName("pill")
-        self.count_label.setFixedHeight(18)
+        self.panel_tabs = Segmented([
+            ("regions", "Regions  0", None, "What will be blurred"),
+            ("marks", "Marks  0", None, "The plates and faces marked by clicking")])
+        self._build_marks_list()
+        self.remove_marks_button = tool_button(
+            "Remove mark  (Del)", "delete", "Regions already tracked stay",
+            self.remove_picked_marks)
+        self.remove_marks_button.setEnabled(False)
         self.span_label = QLabel("no region selected")
         self.span_label.setObjectName("dim")
         self.start_here = tool_button(
@@ -1387,7 +1393,7 @@ class Studio(Marking, QMainWindow):
             lambda: self.move_edge("end"))
         self.delete_button = tool_button("Delete selected  (Del)", "delete",
                                          slot=self.delete_selected)
-        self.select_all_button = tool_button("Select all", None, "Select every region",
+        self.select_all_button = tool_button("Select all", None, "Select everything in the list",
                                              self.select_all, "flat")
         self.progress = QProgressBar()
         self.progress.setFixedSize(220, 12)
@@ -1482,14 +1488,18 @@ class Studio(Marking, QMainWindow):
         right = QVBoxLayout(panel)
         right.setContentsMargins(12, 10, 12, 12)
         right.setSpacing(8)
-        heading = QLabel("Blur regions")
-        heading.setObjectName("heading")
         top = QHBoxLayout()
-        top.addWidget(heading)
-        top.addWidget(self.count_label, 0, Qt.AlignVCenter)
+        top.addWidget(self.panel_tabs)
         top.addStretch(1)
         top.addWidget(self.select_all_button)
         right.addLayout(top)
+        pages = QStackedWidget()
+        right.addWidget(pages, 1)
+        right, second = [self._panel_page(pages) for _ in range(2)]
+        self.panel_tabs.currentIndexChanged.connect(pages.setCurrentIndex)
+        second.addWidget(self.marks_list, 1)
+        second.addWidget(self.remove_marks_button)
+        self.remove_marks_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         right.addWidget(self.events_list, 1)
         right.addWidget(self.span_label)
         edges = QHBoxLayout()
@@ -1521,6 +1531,15 @@ class Studio(Marking, QMainWindow):
         status.addPermanentWidget(self.stop_button)
         status.addPermanentWidget(self.info)
 
+    @staticmethod
+    def _panel_page(pages):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        pages.addWidget(page)
+        return layout
+
     def toggle_panel(self):
         shown = self.panel.isHidden()
         self.panel.setVisible(shown)
@@ -1545,6 +1564,8 @@ class Studio(Marking, QMainWindow):
 
     def _mode_changed(self, index):
         self.canvas.adding = index > 0
+        if index == MARK_MODE:
+            self.panel_tabs.setCurrentIndex(1)
         self.canvas.setCursor(Qt.CrossCursor if index > 0 else Qt.ArrowCursor)
         self._update_history_buttons()
 
@@ -1596,7 +1617,7 @@ class Studio(Marking, QMainWindow):
         QShortcut(QKeySequence("Ctrl+Right"), self, lambda: self.skip(1))
         QShortcut(QKeySequence("Shift+Left"), self, lambda: self.skip(-5))
         QShortcut(QKeySequence("Shift+Right"), self, lambda: self.skip(5))
-        QShortcut(QKeySequence(Qt.Key_Delete), self, self.delete_selected)
+        QShortcut(QKeySequence(Qt.Key_Delete), self, self.delete_pressed)
         QShortcut(QKeySequence(Qt.Key_Escape), self, self.stop_follow)
         QShortcut(QKeySequence("["), self, lambda: self.move_edge("start"))
         QShortcut(QKeySequence("]"), self, lambda: self.move_edge("end"))
@@ -1905,6 +1926,8 @@ class Studio(Marking, QMainWindow):
             self.snap_at(rect.center().x(), rect.center().y(), box=box)
 
     def pick(self, index, additive=False):
+        if index >= 0:
+            self.marks_list.clearSelection()     # Del is for the region now
         if additive and index >= 0:
             if index in self.selection:
                 self.selection.remove(index)
@@ -2037,8 +2060,9 @@ class Studio(Marking, QMainWindow):
         self.delete_button.setEnabled(count > 0)
 
     def select_all(self):
-        self.events_list.selectAll()
-        self.events_list.setFocus()
+        shown = self.events_list if self.panel_tabs.currentIndex() == 0 else self.marks_list
+        shown.selectAll()
+        shown.setFocus()
 
     def list_picked(self, row):
         """Moving the current row jumps the video to where that region starts."""
@@ -2059,6 +2083,12 @@ class Studio(Marking, QMainWindow):
         self.redraw()
         self.note(f"Corrected this region at {timecode(self.video.index / self.video.fps)} "
                   f"- the frames back to the previous mark follow the correction")
+
+    def delete_pressed(self):
+        if self.panel_tabs.currentIndex() == 1 and self.marks_list.selectedItems():
+            self.remove_picked_marks()
+        else:
+            self.delete_selected()
 
     def delete_selected(self):
         if not self.selection:
@@ -2090,7 +2120,7 @@ class Studio(Marking, QMainWindow):
                 "start": timecode(event["start"]), "detail": detail,
                 "duration": f"{event.get('duration', 0):.1f} s"})
             self.events_list.addItem(item)
-        self.count_label.setText(str(len(self.regions.events)))
+        self.panel_tabs.setLabel(0, f"Regions  {len(self.regions.events)}")
         self.selection = [i for i in self.selection
                           if 0 <= i < len(self.regions.events)]
         for index in self.selection:
