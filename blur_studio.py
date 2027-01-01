@@ -8,6 +8,8 @@ line, and a report made on the command line still opens here.
 
 import copy
 import faulthandler
+import gc
+import os
 from collections import OrderedDict
 import json
 import re
@@ -50,6 +52,10 @@ def open_crash_log(path=CRASH_LOG):
     return stream, crashed
 
 
+if __name__ == "__main__":
+    import studio_setup
+    studio_setup.run_if_needed()      # on a fresh download, fetch the libraries first
+
 # Before the heavy imports, so a failure loading torch or Qt is caught too
 CRASH_STREAM, CRASHED_BEFORE = (open_crash_log() if __name__ == "__main__"
                                 else (None, False))
@@ -68,8 +74,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QVBoxLayout, QWidget)
 
 import blur_privacy as bp
+import components
 import model_store
 import sam_follow
+import studio_setup
 import studio_theme as theme
 from studio_marks import MARK_MODE, Marking
 from studio_models import ModelsDialog
@@ -1021,7 +1029,7 @@ class Snap(QThread):
         """SAM follows unless the config says otherwise or it is not installed."""
         if self.cfg.get("follower", "sam") != "sam":
             return False
-        return Snap.sam is not None or (sam_follow.MODEL_DIR / "model.safetensors").exists()
+        return Snap.sam is not None or (sam_follow.model_dir() / "model.safetensors").exists()
 
     def _sam_follow(self, capture, frame, box, fps, total, width, height):
         """Follow the box both ways with SAM until the subject has gone.
@@ -1595,7 +1603,7 @@ class Studio(Marking, QMainWindow):
         self._action(find, "Analyse the next 15 seconds", "Ctrl+R", self.analyse_here)
         self._action(find, "Stop", None, self.stop_job)
         find.addSeparator()
-        self._action(find, "Models...", None, self.show_models)
+        self._action(find, "Downloads...", None, self.show_models)
 
         marks = bar.addMenu("&Markers")
         self._action(marks, "Mark plates and faces", "M", self.toggle_marking)
@@ -2136,6 +2144,10 @@ class Studio(Marking, QMainWindow):
         if self.models_window is None:
             self.models_window = ModelsDialog(self)
             self.models_window.changed.connect(self._models_changed)
+            self.models_window.releasing.connect(self._release_models)
+            self.models_window.uninstall_library.connect(self._reopen_to_uninstall)
+            self.models_window.in_use = lambda: bool(
+                self.job or self.snapper or self.tracking)
         self.models_window.refresh()
         self.models_window.show()
         self.models_window.raise_()
@@ -2143,12 +2155,22 @@ class Studio(Marking, QMainWindow):
     def _models_changed(self):
         Snap.detectors = None            # loaded again with the new file next time
 
-    def _needs_models(self):
+    def _release_models(self):
+        Snap.detectors = Snap.sam = None
+        gc.collect()
+
+    def _reopen_to_uninstall(self, name):
+        """Libraries are in use while this runs: a new process removes them after it."""
+        studio_setup.reopen(["--uninstall", name, "--after", str(os.getpid())])
+        self.models_window.close()
+        self.close()
+
+    def _needs_models(self, tools_only=False):
         """Offer the download when something is missing, instead of failing later."""
-        lacking = model_store.missing()
+        lacking = components.missing() + ([] if tools_only else model_store.missing())
         if not lacking:
             return False
-        self.note("Missing models: " + ", ".join(m["name"].lower() for m in lacking))
+        self.note("Missing: " + ", ".join(m["name"].lower() for m in lacking))
         self.show_models()
         return True
 
@@ -2350,7 +2372,7 @@ class Studio(Marking, QMainWindow):
                     f"Analysing {timecode(start)} to {timecode(start + 15)}")
 
     def render_all(self):
-        if self._needs_video():
+        if self._needs_video() or self._needs_models(tools_only=True):
             return
         self.save_report()
         if not self.report_path:
@@ -2365,7 +2387,7 @@ class Studio(Marking, QMainWindow):
                     "Rendering the whole video")
 
     def patch(self):
-        if self._needs_video():
+        if self._needs_video() or self._needs_models(tools_only=True):
             return
         spans = self.regions.edited_spans()
         if not spans:

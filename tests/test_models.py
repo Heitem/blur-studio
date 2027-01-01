@@ -52,7 +52,7 @@ check("plates and faces are the ones the detector loads",
       bs.bp.plate_model_path({}) == store.MODELS[0]["files"][0][1]
       and bs.bp._first_existing(bs.bp.FACE_MODELS) == store.MODELS[1]["files"][0][1])
 check("SAM goes where the follower looks",
-      store.MODELS[2]["files"][0][1].parent == bs.sam_follow.MODEL_DIR)
+      store.MODELS[2]["files"][0][1].parent == bs.sam_follow.model_dir())
 
 print("\n-- downloading")
 a = model("A", "/a.onnx")
@@ -93,7 +93,8 @@ w.snap_at(100, 100)
 dialog = w.models_window
 check("adding a blur offers the download", w.snapper is None and dialog.isVisible())
 check("says what is missing", "a, b" in w.log.text(), w.log.text())
-check("both marked missing", [dialog.rows[n][0].text() for n in "AB"] == ["Missing"] * 2)
+check("both marked missing, with the size", dialog.rows["B"][0].text() == "Missing, 3 MB"
+      and dialog.rows["A"][0].text().startswith("Missing"), dialog.rows["B"][0].text())
 def run():
     dialog.download_button.click()
     until = time.time() + 20
@@ -101,11 +102,12 @@ def run():
         app.processEvents(); time.sleep(0.01)
 run()
 check("both installed", store.missing() == [] and
-      [dialog.rows[n][0].text() for n in "AB"] == ["Installed"] * 2, dialog.message.text())
+      [dialog.rows[n][0].text() for n in "AB"] == ["Installed, 5 MB", "Installed, 3 MB"],
+      dialog.rows["A"][0].text())
 check("download button gone", dialog.download_button.isHidden())
 check("detectors load again", bs.Snap.detectors is None)
 store.MODELS.append(model("C", "/gone.onnx"))
-dialog.rows["C"] = dialog.rows["B"]
+dialog.rows["C"], dialog.buttons["C"] = dialog.rows["B"], dialog.buttons["B"]
 dialog.refresh(); run()
 check("an error is shown and can be retried", "404" in dialog.message.text()
       and not dialog.download_button.isHidden(), dialog.message.text())

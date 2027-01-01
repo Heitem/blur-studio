@@ -7,6 +7,8 @@ correct every blur by hand before rendering.
 - `blur_studio.py` - the window for reviewing, correcting and rendering (`blur_studio.bat`)
 - `studio_theme.py`, `studio_widgets.py`, `studio_titlebar.py` - the window's colours, icons,
   timeline, region list and title bar
+- `studio_setup.py`, `studio_models.py`, `studio_tasks.py`, `components.py`, `model_store.py` -
+  the Downloads window
 - `studio_marks.py` - marking by clicking, and tracking all marks
 - `sam_follow.py` - follows one plate or face through its whole pass with SAM 2.1
 - `train_plates.py` - trains and evaluates a plate model on your own hand-placed boxes
@@ -15,18 +17,33 @@ It started as part of a fork of
 [mazsola2k/ai-video-editor](https://github.com/mazsola2k/ai-video-editor) and was
 moved here with its history once it no longer depended on the editing pipeline.
 
-## Setup
+## Install
 
-Windows, Python 3.11, an NVIDIA GPU with a CUDA 13 driver, and ffmpeg on the PATH.
+Windows 10 or 11 and an NVIDIA GPU with a CUDA 13 driver. About 10 GB of free space to install, 6 GB once done.
+
+1. Download `BlurStudio-<version>.zip` from the
+   [releases](https://github.com/Heitem/blur-studio/releases) and unpack it into a folder
+   you can write to, with a short path such as `C:\BlurStudio`.
+2. Start `Blur Studio.exe`. The first time it opens a window that downloads what it runs
+   on: PyTorch with CUDA, the detection and tracking libraries, ffmpeg and the models,
+   about 3.8 GB in all. Python is included, and nothing is installed outside the folder.
+
+The same window is under **Detect > Downloads...** later. It shows what each part takes
+on disk and can uninstall it, and **Change folder...** keeps the models elsewhere, moving
+the ones already there if you like (remembered in `settings.json`). Large downloads carry on where
+they stopped, and the big files are pinned to one version and checked before use
+(`components.py`, `model_store.py`).
+
+## Running from source
+
+Python 3.11, and ffmpeg on the PATH.
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-Then start Blur Studio and open **Detect > Models...**, which downloads whatever is
-missing (about 1.4 GB in all). A stopped download carries on where it was, and every
-file is pinned to one version and checked before use (`model_store.py`).
+Then start `blur_studio.bat`. `make_release.py <version>` builds the zip above into `dist/`.
 
 | File | Used for | Source |
 |------|----------|--------|
@@ -34,7 +51,7 @@ file is pinned to one version and checked before use (`model_store.py`).
 | `models/face_yolo11l.onnx` | faces | [deepghs/yolo-face](https://huggingface.co/deepghs/yolo-face) |
 | `models/sam2.1-hiera-large/` | following a plate or face | [facebook/sam2.1-hiera-large](https://huggingface.co/facebook/sam2.1-hiera-large) |
 | `models/text_detection_en_ppocrv3_2023may.onnx` | plate text fallback | [opencv/text_detection_ppocr](https://huggingface.co/opencv/text_detection_ppocr) |
-| Faster R-CNN, in torch's own cache | cars and people | torchvision |
+| `models/checkpoints/` (Faster R-CNN), or torch's own cache if it is already there | cars and people | torchvision |
 
 ## Marking plates and faces, then tracking them all
 
@@ -126,7 +143,7 @@ Same recall, but one detector's mistakes are removable and the other's are not.
 Set `face_detector` to `yunet` to go back.
 
 Both live in `models/`, which is gitignored; Blur Studio downloads them (Detect >
-Models...).
+Downloads...).
 
 Plates are detected on **overlapping tiles** of the frame. A plate is a small
 object, and shrinking a 4K frame to the detector's 640px input leaves too little of

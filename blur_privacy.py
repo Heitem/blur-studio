@@ -42,6 +42,8 @@ from PIL import Image
 from torchvision.models.detection import (fasterrcnn_resnet50_fpn,
                                           FasterRCNN_ResNet50_FPN_Weights)
 
+import components
+import model_store
 import output_paths
 
 try:
@@ -53,8 +55,8 @@ try:
 except Exception:                       # CPU-only install, or no onnxruntime
     ort = None
 
-MODEL_DIR = Path(__file__).resolve().parent / "models"
-YUNET_MODEL = MODEL_DIR / "face_detection_yunet_2023mar.onnx"
+components.use_tools()
+YUNET_MODEL = "face_detection_yunet_2023mar.onnx"
 # YOLO face models first. Measured against YuNet on real dashcam frames: both find
 # the same real faces at similar confidence, but YuNet's false positives are large
 # - a road sign at 356px, car bodywork at 71px - so they clear the size gate, while
@@ -65,23 +67,30 @@ PLATE_MODELS = ("license_plate_yolo11x.onnx", "license_plate_yolo11l.onnx",
                 "license_plate_yolo11m.onnx", "license_plate_yolo11s.onnx")
 
 
+def model_path(name):
+    """A model in the chosen folder, or one of your own left in the app's models/."""
+    path = model_store.MODEL_DIR / name
+    own = model_store.DEFAULT_DIR / name
+    return own if own.exists() and not path.exists() else path
+
+
 def _first_existing(names):
     for name in names:
-        path = MODEL_DIR / name
+        path = model_path(name)
         if path.exists():
             return path
-    return MODEL_DIR / names[-1]
+    return model_path(names[-1])
 
 
 def plate_model_path(cfg):
     """privacy.plate_model when set - a file in models/ - else the best one present."""
     name = str(cfg.get("plate_model") or "").strip()
-    return MODEL_DIR / name if name else _first_existing(PLATE_MODELS)
+    return model_path(name) if name else _first_existing(PLATE_MODELS)
 # Generic scene-text detection, used only where the plate detector came up empty.
 # A plate the plate model cannot recognise is still readable characters: on the
 # truck at 7:04 all three plate models return nothing at any confidence while this
 # boxes the number at 0.96.
-TEXT_MODEL = MODEL_DIR / "text_detection_en_ppocrv3_2023may.onnx"
+TEXT_MODEL = "text_detection_en_ppocrv3_2023may.onnx"
 
 PERSON_LABEL = 1
 VEHICLE_LABELS = {3, 4, 6, 8}   # car, motorcycle, bus, truck
@@ -109,15 +118,15 @@ def load_detectors(cfg):
             runner = _YoloRunner(face_model, cfg.get("use_gpu", True))
             face = {"kind": "yolo", "net": runner,
                     "name": f"{face_model.name} [{runner.device}]"}
-        elif YUNET_MODEL.exists():
-            face = {"kind": "yunet", "name": YUNET_MODEL.name,
+        elif model_path(YUNET_MODEL).exists():
+            face = {"kind": "yunet", "name": YUNET_MODEL,
                     "det": cv2.FaceDetectorYN.create(
-                        str(YUNET_MODEL), "", (320, 320),
+                        str(model_path(YUNET_MODEL)), "", (320, 320),
                         float(cfg.get("face_confidence", 0.5)), 0.3, 5000)}
         else:
             raise FileNotFoundError(
-                f"No face model in {MODEL_DIR}. Download it in "
-                "Blur Studio: Detect > Models...")
+                f"No face model in {model_store.MODEL_DIR}. Download it in "
+                "Blur Studio: Detect > Downloads...")
     context = None
     if cfg.get("require_context", True):
         # One COCO pass per sampled frame gives person and vehicle boxes, used to
@@ -129,6 +138,8 @@ def load_detectors(cfg):
         # truck at 7:04 is detected at 0.22-0.29 - under a 0.3 bar, and its plate
         # is readable in those frames. Detect down to the lower bar and filter per
         # use rather than choosing one number for both.
+        # torch looks in <hub folder>/checkpoints
+        torch.hub.set_dir(str(model_store.cars_folder().parent))
         model = fasterrcnn_resnet50_fpn(
             weights=weights,
             box_score_thresh=min(
@@ -141,7 +152,7 @@ def load_detectors(cfg):
         if not path.exists():
             raise FileNotFoundError(
                 f"Plate model missing: {path}. "
-                "Download it in Blur Studio: Detect > Models...")
+                "Download it in Blur Studio: Detect > Downloads...")
         plate = _YoloRunner(path, cfg.get("use_gpu", True))
     text = load_text_detector(cfg) if cfg.get("blur_plates", True) else None
     return face, plate, context, text
@@ -989,11 +1000,11 @@ class _TextRunner:
 
 def load_text_detector(cfg):
     """PP-OCR text detection, or None when it is off or missing."""
-    if not cfg.get("text_fallback", True) or not TEXT_MODEL.exists():
+    if not cfg.get("text_fallback", True) or not model_path(TEXT_MODEL).exists():
         return None
-    runner = _TextRunner(TEXT_MODEL, cfg)
+    runner = _TextRunner(model_path(TEXT_MODEL), cfg)
     return {"det": runner, "size": runner.size,
-            "name": f"{TEXT_MODEL.name} [{runner.device}]"}
+            "name": f"{TEXT_MODEL} [{runner.device}]"}
 
 
 def text_boxes(detector, image):

@@ -15,6 +15,13 @@ __pycache__/
 # Model weights (see README for where each comes from)
 /models/
 
+# Downloaded by the app, and what make_release.py builds
+/tools/
+/downloads/
+/installing.txt
+/settings.json
+/dist/
+
 # Clips and reports the tests make
 /tests/.work/
 

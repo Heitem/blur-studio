@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "training"
 DATA = WORK / "data"
 WEIGHTS = ROOT / "models" / "yolo26"
-CURRENT = bp.MODEL_DIR / "license_plate_yolo11x.onnx"
+CURRENT = bp.model_store.MODEL_DIR / "license_plate_yolo11x.onnx"
 
 SCENE_GAP = 10.0          # seconds between marks that still count as one scene
 VAL_SHARE = 5             # one scene in this many is held out
@@ -254,7 +254,7 @@ def export(args):
     weights = Path(args.weights)
     made = Path(YOLO(str(weights)).export(format="onnx", imgsz=640, dynamic=True,
                                           simplify=True))
-    target = bp.MODEL_DIR / f"license_plate_{args.name}.onnx"
+    target = bp.model_store.MODEL_DIR / f"license_plate_{args.name}.onnx"
     shutil.move(str(made), target)
     runner = bp._YoloRunner(target, True)
     out = runner(np.zeros((2, 3, 640, 640), np.float32))

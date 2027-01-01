@@ -39,6 +39,7 @@ ICONS = {
     "delete": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>',
     "mark": '<path d="M12 21s-7-6.500-7-11a7 7 0 0 1 14 0c0 4.500-7 11-7 11z"/><circle cx="12" cy="10" r="2.500"/>',
     "track": '<path d="M3 17l5-5 4 3 8-9M15 6h5v5"/>',
+    "download": '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
     "panel": '<path d="M3 4h18v16H3zM9 4v16"/>',
     "minimise": '<path d="M6 12h12"/>',
     "maximise": '<path d="M6 6h12v12H6z"/>',

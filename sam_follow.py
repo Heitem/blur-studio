@@ -5,22 +5,25 @@ until it leaves the picture. Each frame is cropped around where the object is
 expected, because SAM sees frames at 1024px and a 15px plate on a 2560px frame
 would shrink to 6px; in the crop it is enlarged instead.
 """
-from pathlib import Path
-
 import cv2
 import numpy as np
 
-MODEL_DIR = Path(__file__).resolve().parent / "models" / "sam2.1-hiera-large"
+import model_store
+
+
+def model_dir():
+    return model_store.MODEL_DIR / "sam2.1-hiera-large"
 
 
 class SamFollower:
-    def __init__(self, model_dir=MODEL_DIR, device=None):
+    def __init__(self, folder=None, device=None):
         import torch  # loaded on first use, not when Studio starts
         from transformers import Sam2VideoModel, Sam2VideoProcessor
+        folder = str(folder or model_dir())
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
-        self.processor = Sam2VideoProcessor.from_pretrained(str(model_dir))
-        self.model = Sam2VideoModel.from_pretrained(str(model_dir)).to(self.device, dtype=self.dtype)
+        self.processor = Sam2VideoProcessor.from_pretrained(folder)
+        self.model = Sam2VideoModel.from_pretrained(folder).to(self.device, dtype=self.dtype)
         self.model.eval()
 
     def follow(self, frames, box, crop_factor=8.0, min_crop=256, patience=6, min_score=0.0,
