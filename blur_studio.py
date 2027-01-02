@@ -1379,7 +1379,8 @@ class Studio(Marking, QMainWindow):
         self.events_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.events_list.currentRowChanged.connect(self.list_picked)
         self.events_list.itemSelectionChanged.connect(self.list_selection_changed)
-        self.events_list.setItemDelegate(RegionDelegate(self.events_list))
+        self.rows = RegionDelegate(self.events_list)
+        self.events_list.setItemDelegate(self.rows)
         self.events_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.events_list.setMouseTracking(True)
         self.events_list.setToolTip("Ctrl-click or Shift-click for several")
@@ -1768,8 +1769,23 @@ class Studio(Marking, QMainWindow):
                   self.regions.events[index].get("source", "auto"), box)
                  for index, box in self.regions.at(moment)]
         self.canvas.show_boxes(boxes, self.selected, self.selection)
+        shown = {index for index, *_rest in boxes}
         self.slider.show_regions(self.regions.events, self.selection, self.show_marks(),
-                                 self.video.fps)
+                                 self.video.fps, shown)
+        self._outline_rows(shown)
+
+    def _outline_rows(self, shown):
+        """Outline the regions on the picture now, and bring them into the list's view."""
+        if shown == self.rows.shown:
+            return
+        self.rows.shown = shown
+        view = self.events_list.viewport()
+        items = [self.events_list.item(index) for index in sorted(shown)]
+        items = [item for item in items if item]
+        if items and not any(view.rect().contains(self.events_list.visualItemRect(item))
+                             for item in items):
+            self.events_list.scrollToItem(items[0], QAbstractItemView.PositionAtCenter)
+        view.update()
 
     def slider_moved(self, value):
         if self.video and value != self.video.index:

@@ -123,9 +123,11 @@ class Timeline(QSlider):
         self.regions = []
         self.markers = []
         self.selection = set()
+        self.shown = set()          # regions on the picture right now
 
-    def show_regions(self, regions, selection, markers, fps):
+    def show_regions(self, regions, selection, markers, fps, shown=()):
         self.regions, self.selection = regions, set(selection)
+        self.shown = set(shown)
         self.markers, self.fps = markers, fps or 30.0
         self.update()
 
@@ -170,10 +172,11 @@ class Timeline(QSlider):
                 bar = QRectF(left, tops.get(event["kind"], tops["plate"]),
                              max(2.0, right - left), lane)
                 colour = QColor(region_colour(event["kind"], event.get("source", "auto")))
-                colour.setAlpha(255 if chosen else 165)
+                on_screen = index in self.shown
+                colour.setAlpha(255 if chosen or on_screen else 165)
                 painter.fillRect(bar, colour)
-                if chosen:
-                    painter.setPen(QPen(Qt.white, 1))
+                if chosen or on_screen:
+                    painter.setPen(QPen(QColor(255, 255, 255, 255 if chosen else 170), 1))
                     painter.drawRect(bar.adjusted(-1, -1, 0, 0))
 
         painter.setRenderHint(QPainter.Antialiasing)
@@ -214,7 +217,12 @@ class Timeline(QSlider):
 
 
 class RegionDelegate(QStyledItemDelegate):
-    """A region as a row: colour, start time, kind, and how long it lasts."""
+    """A region as a row: colour, start time, kind, and how long it lasts.
+
+    Rows in `shown` are outlined: they are on the picture right now.
+    """
+
+    shown = frozenset()
 
     def sizeHint(self, _option, _index):
         return QSize(100, 42)
@@ -232,6 +240,9 @@ class RegionDelegate(QStyledItemDelegate):
         area = QRectF(option.rect)
         painter.fillRect(QRectF(area.left(), area.top() + 5, 4, area.height() - 10),
                          region_colour(row["kind"], row["source"]))
+        if index.row() in self.shown:
+            painter.setPen(QPen(region_colour(row["kind"], row["source"]), 2))
+            painter.drawRect(area.adjusted(1, 1, -1, -1))
         area.adjust(14, 4, -10, -4)
         bold = QFont(option.font)
         bold.setWeight(QFont.DemiBold)

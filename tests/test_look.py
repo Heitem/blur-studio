@@ -58,6 +58,26 @@ check("count shown", w.panel_tabs.group.button(0).text() == "Regions  2")
 check("rows carry their details",
       w.events_list.item(1).data(Qt.UserRole)["detail"] == "Face")
 
+print("\n-- what is on the picture now")
+w.show_index(60); app.processEvents()
+check("outlined while shown", w.rows.shown == {0} and w.slider.shown == {0}, str(w.rows.shown))
+def edge(row):
+    rect = w.events_list.visualItemRect(w.events_list.item(row))
+    shot = w.events_list.viewport().grab().toImage(); k = shot.width() / w.events_list.viewport().width()
+    return shot.pixelColor(round(rect.center().x() * k), round((rect.top() + 1) * k))
+check("the outline is drawn on that row only", edge(0).blue() > 200 and edge(1).blue() < 80,
+      f"{edge(0).name()} {edge(1).name()}")
+w.show_index(120); app.processEvents()
+check("gone between regions", w.rows.shown == set() and edge(0).blue() < 80)
+w.regions.events = [event("plate", "auto", n / 10, n / 10 + 0.05) for n in range(90)]
+w.refresh_list(); w.show_index(0); app.processEvents()
+w.show_index(240); app.processEvents()
+rect = w.events_list.visualItemRect(w.events_list.item(min(w.rows.shown or {0})))
+check("the list follows to it", w.rows.shown and w.events_list.viewport().rect().contains(rect),
+      f"{w.rows.shown} {rect}")
+w.regions.events = [event("plate", "auto", 1, 3), event("face", "auto", 5, 7)]
+w.refresh_list(); w.show_index(0)
+
 print("\n-- buttons")
 QTest.mouseClick(w.mode.group.button(1), Qt.LeftButton)
 check("Add blur switches the canvas", w.canvas.adding and w.mode.currentIndex() == 1)
